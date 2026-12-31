@@ -157,6 +157,8 @@ int vgd_cursor_read(vgd_cursor *c, uint64_t off, void *buf, size_t n, char *err,
  *              twice over, the window the whole first pass left carried into the second (Tribes 2's Wise installer); 0:
  *              zeros), the content size and the stream's size; the tail. Parameters only: the window is made from content
  *              the container holds.
+ *              BODY VERSION 3 (arc-winrarzip, ZIP 13): version 2's fields, then the far lazy rule's lazy_far and lazy_gap
+ *              (dizip.h), then the sizes.
  *   8  VGU_MSZIP   an MSZIP block Microsoft's compressor made (dizip.h, ms), made again exactly from the block before it
  *                  (its 32768 bytes of history, or none for a folder's first block): varints DIZIP_VERSION, the content
  *                  size, the stream's size; the tail. Only vgu_decode_exact_with writes kinds 7 and 8.
@@ -299,6 +301,11 @@ int vgu_decode_exact_7z(const vgu_decode_args *a, vgu_decode_result *res, char *
                            DotNetZip's ParallelDeflateOutputStream; Dishonored's UDKRedis.zip), engine 5 then 4, level 9 first,
                            memLevel 8, for a stream without history whose first sync marker ends its first 65,536 content bytes:
                            a kind 11 unit; tried after Go's */
+#define VGU_X_IZFAR 131072u /* (arc-winrarzip, ZIP 13) Info-ZIP's deflate with the far lazy rule (dizip.h's lazy_far 16384 and lazy_gap
+                           1536), DEFL_UNDETERM and the window a->izwindow (carried from the streams before): level 9 (SWAT 4's
+                           SDK, zip 2.x for Win32), then level 6 with an 8 KiB literal buffer (Starsiege: Tribes' 2008 zips,
+                           Savage); a kind 7 unit of body version 3 (body version 2's fields, then lazy_far and lazy_gap before
+                           the sizes); tried after Tribes' setting (VGU_X_IZ13C) */
 int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decode_result *res, char *err, size_t errlen);
 
 /* Where a unit is, for an encoder. */

@@ -3114,6 +3114,138 @@ static void case_v13(void)
     free(zz.p); free(z.p); free(a.p); free(A); free(k5.p); free(k4.p); free(sg.p); free(sf.p); free(s4.p); free(K); free(S);
     P = keep; V = keepv;
 }
+#define FAR_KA1_N 75742u
+#define FAR_KA1_CRC 0xb2d479afu
+#define FAR_KA2_N 45432u
+#define FAR_KA2_CRC 0x68ede4f8u
+
+/* (arc-winrarzip) the far lazy rule (dizip.h's lazy_far, lazy_gap): Info-ZIP at level 9 (SWAT 4's SDK) and at level 6 with
+ * an 8 KiB literal buffer (Tribes, Savage), DEFL_UNDETERM, the window carried */
+/* random symbols of a 64-letter alphabet with a site every 997 bytes from 21000 on: a 3-byte match 100 back and, one byte
+ * later, a 4-byte match 20000 back (the far rule keeps the first) */
+static void far_text(unsigned char *d, size_t n, uint32_t x)
+{
+    for (size_t i = 0; i < n; i++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; d[i] = (unsigned char)(0x30 + (x >> 8) % 64); }
+    for (size_t p = 21000; p + 16 < n; p += 997) {
+        memcpy(d + p - 100, d + p, 3); d[p - 97] = d[p + 3] ^ 0x55;
+        memcpy(d + p + 1 - 20000, d + p + 1, 4); d[p + 5 - 20000] = d[p + 5] ^ 0x55;
+    }
+}
+static ptest_buf deflated_far(const unsigned char *d, size_t n, int tribes, int far, uint8_t *win)
+{
+    dizip_params p = tribes ? (dizip_params){ 6, 15, 13, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } : (dizip_params){ 9, 15, 15, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    if (far) { p.lazy_far = 16384; p.lazy_gap = 1536; }
+    ptest_buf b = { 0 };
+    mpull m = { d, n, 0 };
+    dizip *e = dizip_new(&p, n, win, mpull_fn, &m);
+    for (;;) { const uint8_t *q; size_t k; if (!e || dizip_more(e, &q, &k) <= 0) break; ptest_buf_write(&b, q, k); }
+    if (e && win) memcpy(win, dizip_window(e), DIZIP_WINDOW);
+    dizip_free(e);
+    return b;
+}
+static void case_v13_far(void)
+{
+    const vg_plugin *Z12 = vg_plugin_find("ZIP", 12), *Z13 = vg_plugin_find("ZIP", 13), *keep = P;
+    if (!Z12 || !Z13) { CHECK(0); return; }
+    uint32_t keepv = V;
+    char err[256] = "";
+    const size_t N1 = 100000, N2 = 60000;
+    unsigned char *T1 = malloc(N1), *T2 = malloc(N2);
+    far_text(T1, N1, 11);
+    far_text(T2, N2, 12);
+    uint8_t *w = calloc(1, DIZIP_WINDOW), *w0 = calloc(1, DIZIP_WINDOW);
+    /* SWAT 4's setting: the first member from zeros, the second from the window the first left */
+    ptest_buf f1 = deflated_far(T1, N1, 0, 1, w), f2 = deflated_far(T2, N2, 0, 1, w);
+    ptest_buf g1 = deflated_far(T1, N1, 0, 0, w0), g2 = deflated_far(T2, N2, 0, 0, w0);
+    /* the rule changes both streams; and a pin of what this build makes (the rule was found on real streams: no program
+     * of the maker exists to give known answers) */
+    CHECK(f1.n != g1.n || memcmp(f1.p, g1.p, f1.n) != 0);
+    CHECK(f2.n != g2.n || memcmp(f2.p, g2.p, f2.n) != 0);
+    fprintf(stderr, "  zip13 far rule: %zu bytes %08x, %zu bytes %08x\n", f1.n, (unsigned)crc_of(f1.p, f1.n), f2.n, (unsigned)crc_of(f2.p, f2.n));
+    CHECK(f1.n == FAR_KA1_N && crc_of(f1.p, f1.n) == FAR_KA1_CRC && f2.n == FAR_KA2_N && crc_of(f2.p, f2.n) == FAR_KA2_CRC);
+    /* Tribes' setting differs from SWAT 4's */
+    memset(w, 0, DIZIP_WINDOW);
+    ptest_buf t1 = deflated_far(T1, N1, 1, 1, w);
+    CHECK(t1.n != f1.n || memcmp(t1.p, f1.p, f1.n) != 0);
+    zspec e[3] = { { "SDK/a.uc", 0, 8, 2, 20, 0x81800020u, f1.p, f1.n, N1, -1, 0, 0 },
+                   { "SDK/b.uc", 0, 8, 2, 20, 0x81800020u, f2.p, f2.n, N2, -1, 0, 0 },
+                   { "SDK/c.txt", 0, 0, 0, 20, 0x81800020u, T1 + 500, 200, 200, -1, 0, 0 } };
+    uint32_t crcs[3] = { crc_of(T1, N1), crc_of(T2, N2), crc_of(T1 + 500, 200) };
+    mk_crc = crcs;
+    ptest_buf zz = mkzip(e, 3, 0, 0), co, re;
+    mk_crc = NULL;
+    P = Z13; V = 13;
+    if (round_trip("zip13 far rule members", zz.p, zz.n, &co, &re, 60)) {
+        rinfo ri;
+        int rok = read_rinfo(&re, &ri);
+        CHECK(rok && ri.ns == 2 && ri.iz == 2 && ri.s[0].kind == VGU_IZIP && ri.s[1].kind == VGU_IZIP);
+        if (rok) {
+            /* body version 3: level 9, hash 15, literal 15, DEFL_UNDETERM, the level's row, carried 1, 16384, 1536 */
+            const unsigned char *u = re.p + ri.s[1].rec_at;
+            CHECK(u[1] == 3 && u[2] == 9 && u[3] == 15 && u[4] == 15 && u[5] == 1 && u[12] == 1 && u[13] == 0x80 && u[14] == 0x80 && u[15] == 0x01 && u[16] == 0x80 && u[17] == 0x0c);
+        }
+        ptest_mem km;
+        vg_reader kr = ptest_reader(&km, re.p, re.n);
+        CHECK(Z13->record_kept(&kr) == 0);
+        ptest_mem cm, rm;
+        ptest_buf bad = { 0 };
+        ptest_buf_write(&bad, re.p, re.n);
+        memcpy(bad.p + bad.n - 40, "VGZIPR12", 8);
+        vg_reader cr = ptest_reader(&cm, co.p, co.n), rr = ptest_reader(&rm, bad.p, bad.n);
+        void *en = Z12->encoder_open(&cr, &rr, err, sizeof err);
+        CHECK(en == NULL && strstr(err, "body version 3"));
+        if (en) Z12->encoder_close(en);
+        free(bad.p);
+        if (rok) {
+            /* the second unit's threshold made 20480 (past the sites' 20000), or 32768: other bytes; its window carried in
+             * mode 2: refused (Info-ZIP's carried window only matters to a stream's last match, which these do not reach) */
+            const size_t at = (size_t)ri.s[1].rec_at;
+            for (int f = 0; f < 3; f++) {
+                ptest_buf b2 = { 0 };
+                ptest_buf_write(&b2, re.p, re.n);
+                if (f == 0) b2.p[at + 14] = 0xa0;
+                else if (f == 1) b2.p[at + 15] = 0x02;
+                else b2.p[at + 12] = 2;   /* (carried mode 2: ZIP never writes it, refused) */
+                cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, b2.p, b2.n);
+                en = Z13->encoder_open(&cr, &rr, err, sizeof err);
+                int differs = en == NULL;
+                if (en) {
+                    unsigned char *o = malloc(zz.n);
+                    differs = Z13->encode(en, 0, o, zz.n, err, sizeof err) != VG_OK || memcmp(o, zz.p, zz.n) != 0;
+                    free(o);
+                    Z13->encoder_close(en);
+                }
+                CHECK(differs);
+                if (!differs) fprintf(stderr, "    far-rule unit mutation %d made the same bytes\n", f);
+                free(b2.p);
+            }
+        }
+        rinfo_free(&ri);
+        free(co.p); free(re.p);
+    }
+    /* Tribes' setting alone */
+    {
+        zspec e1[1] = { { "base/x.dts", 0, 8, 0, 20, 0x20, t1.p, t1.n, N1, -1, 0, 0 } };
+        uint32_t c1[1] = { crc_of(T1, N1) };
+        mk_crc = c1;
+        ptest_buf z1 = mkzip(e1, 1, 0, 0), c, r;
+        mk_crc = NULL;
+        P = Z13; V = 13;
+        if (round_trip("zip13 far rule, Tribes' setting", z1.p, z1.n, &c, &r, 20)) {
+            rinfo ri;
+            CHECK(read_rinfo(&r, &ri) && ri.ns == 1 && ri.s[0].kind == VGU_IZIP && r.p[ri.s[0].rec_at + 2] == 6 && r.p[ri.s[0].rec_at + 4] == 13);
+            rinfo_free(&ri);
+            free(c.p); free(r.p);
+        }
+        P = Z12; V = 12;
+        CHECK(expect_refusal("zip12 refuses Tribes' far-rule stream", &z1, "no setting of the zlib family", 0));
+        free(z1.p);
+    }
+    P = Z12; V = 12;
+    CHECK(expect_refusal("zip12 refuses the far rule's streams", &zz, "no setting of the zlib family", 0));
+    free(zz.p); free(f1.p); free(f2.p); free(g1.p); free(g2.p); free(t1.p); free(w); free(w0); free(T1); free(T2);
+    P = keep; V = keepv;
+}
 
 int main(int argc, char **argv)
 {
@@ -3141,6 +3273,7 @@ int main(int argc, char **argv)
         case_v10(13);
         zv11 = 13; case_v11(); zv11 = 11;
         case_v13();
+        case_v13_far();
         if (!getenv("ZIP_KEEP")) sh("rm -rf '%s'", dir);
         return PTEST_DONE();
     }
@@ -3313,6 +3446,7 @@ int main(int argc, char **argv)
     case_v12();
     fprintf(stderr, "ZIP 13: DotNetZip (the family's engines 4 and 5, segments compressed apart)\n");
     case_v13();
+    case_v13_far();
     V = 2;
     P = vg_plugin_find("ZIP", 2);
     if (!getenv("ZIP_NO_BIG") && !getenv("ZIP_ONLY_V4") && !only5) family_big();

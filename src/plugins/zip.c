@@ -1821,7 +1821,7 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
         /* (version 12) and Cloudflare's zlib, last, or first while the stream before was its */
         /* (version 13, arc-winrarzip: the one place it adds its encoders) */
         int dres = ver >= 12 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ | VGU_X_IZ13C | VGU_X_MZ | (mz_late ? VGU_X_MZ_LAST : 0) |
-                                                        VGU_X_CFZ | (cf_first ? VGU_X_CFZ_FIRST : 0) | (ver >= 13 ? VGU_X_SEGZ : 0u), &res, why, sizeof why)
+                                                        VGU_X_CFZ | (cf_first ? VGU_X_CFZ_FIRST : 0) | (ver >= 13 ? VGU_X_SEGZ | VGU_X_IZFAR : 0u), &res, why, sizeof why)
                  : ver >= 11 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ | VGU_X_IZ13C | VGU_X_MZ | (mz_late ? VGU_X_MZ_LAST : 0), &res, why, sizeof why)
                  : ver >= 10 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ, &res, why, sizeof why)
                  : ver >= 8 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP, &res, why, sizeof why)
@@ -2054,6 +2054,14 @@ static void *encoder_open_v(const vg_reader *content, const vg_reader *record, i
             zip2_encoder_close(e);
             return NULL;
         }
+        unsigned char bv3 = 0;
+        if (kind == VGU_IZIP && !e->x.v13 && rd(record, s->rec_at + 1, &bv3, 1) == VG_OK && bv3 == 3) {
+            /* (arc-winrarzip) an Info-ZIP unit of body version 3 (the far lazy rule): ZIP 13 only */
+            seterr(err, errlen, "zip: the stream at byte %llu is an Info-ZIP unit of body version 3 (the far lazy rule): only a ZIP 13 record holds one",
+                   (unsigned long long)s->data_at);
+            zip2_encoder_close(e);
+            return NULL;
+        }
         unsigned char fl = 0;
         if (e->x.v5 && !e->x.v9 && kind == VGU_FAMILY && rd(record, s->rec_at + 5, &fl, 1) == VG_OK && (fl >> 4 & 3) == VGZ_ENGINE_MSO) {
             /* (engine 3, Microsoft's deflate: ZIP 9 only) */
@@ -2143,7 +2151,7 @@ static int open_unit(zenc2 *e, uint64_t lo, char *err, size_t errlen)
         unsigned char kb[2];
         if (rd(e->record, s->rec_at, kb, 2) != VG_OK) { seterr(err, errlen, "zip: the record does not read"); return VG_ERR; }
         /* (ZIP 12) and a Cloudflare zlib unit whose window is carried: the same image (zcf.h) */
-        if ((kb[0] == VGU_IZIP && kb[1] == 2) || (e->x.v12 && kb[0] == VGU_CFZ)) {
+        if ((kb[0] == VGU_IZIP && (kb[1] == 2 || (e->x.v13 && kb[1] == 3))) || (e->x.v12 && kb[0] == VGU_CFZ)) {
             /* (mode 1 only: ZIP 10 never writes mode 2, the streams made twice over) */
             int m = vgu_iz_carried(e->record, s->rec_at, s->rec_at + s->rec_n - s->hdr - s->tail);
             if (m != 1 && m != 0) { seterr(err, errlen, "zip: the stream at byte %llu is an Info-ZIP unit whose window is carried in mode %d, which ZIP never writes", (unsigned long long)s->data_at, m); return VG_ERR; }

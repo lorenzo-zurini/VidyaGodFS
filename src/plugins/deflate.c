@@ -1594,12 +1594,17 @@ static int iz_candidates(const vgu_decode_args *a, int ms, size_t from, size_t t
     unsigned warm[64];
     size_t nc = 0;
     const int ms2 = ms == 2;   /* (VGU_X_MS2: body version 2, the byte past a block's end and the warm-up) */
-    const int wz = ms == 3 || ms == 4 || ms == 5 || ms == 6 || wiseb;   /* (arc-oldzip, VGU_X_WZ: WinZip's configurations, body version 2;
+    const int far = ms == 9;   /* (arc-winrarzip, VGU_X_IZFAR: the far lazy rule's settings, carried in mode 1, body version 3) */
+    const int wz = ms == 3 || ms == 4 || ms == 5 || ms == 6 || far || wiseb;   /* (arc-oldzip, VGU_X_WZ: WinZip's configurations, body version 2;
                                                      VGU_X_WISEC: Wise's, carried in mode 1 (4) or 2 (5); arc-zipmakers,
                                                      VGU_X_IZ13C: level 6 with an 8 KiB literal buffer, carried (6)) */
     const int carried = wiseb ? 3 + (int)kback : ms == 5 ? 2 : 1;
     const unsigned char *wzwin = wiseb ? a->izback[kback] : ms == 5 ? a->izwindow2 : a->izwindow;
-    if (ms == 7) {
+    if (far) {
+        ms = 0;
+        cand[nc] = (dizip_params){ 9, 15, 15, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16384, 1536 }; warm[nc++] = 0;   /* (SWAT 4's SDK: zip 2.x for Win32, -9) */
+        cand[nc] = (dizip_params){ 6, 15, 13, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16384, 1536 }; warm[nc++] = 0;   /* (Tribes' 2008 members, Savage) */
+    } else if (ms == 7) {
         ms = 0;
         cand[nc] = (dizip_params){ 6, 15, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }; warm[nc++] = 0;   /* (arc-misc4: Kingdoms' Iron Plague HPIs) */
     } else if (ms == 6) {
@@ -1655,10 +1660,10 @@ static int iz_candidates(const vgu_decode_args *a, int ms, size_t from, size_t t
         int t = iz_try(a, &cand[i], warm[i], used, produced, wz ? wzwin : NULL);
         if (t < 0) { seterr(err, errlen, "deflate: out of memory"); return -1; }
         if (!t) continue;
-        unsigned char b[1 + 14 * 10];
+        unsigned char b[1 + 16 * 10];
         size_t k = 0;
         b[k++] = ms ? VGU_MSZIP : VGU_IZIP;
-        k += x7_put_v(b + k, ms2 || wz ? 2 : DIZIP_VERSION);
+        k += x7_put_v(b + k, far ? 3 : ms2 || wz ? 2 : DIZIP_VERSION);
         if (ms2) { k += x7_put_v(b + k, cand[i].ms_past); k += x7_put_v(b + k, warm[i] + 16u * cand[i].ms_search3); }
         if (!ms) {
             k += x7_put_v(b + k, cand[i].level); k += x7_put_v(b + k, cand[i].hash_bits); k += x7_put_v(b + k, cand[i].lit_bits);
@@ -1666,6 +1671,7 @@ static int iz_candidates(const vgu_decode_args *a, int ms, size_t from, size_t t
             if (wz) {
                 k += x7_put_v(b + k, cand[i].cfg_good); k += x7_put_v(b + k, cand[i].cfg_lazy); k += x7_put_v(b + k, cand[i].cfg_nice);
                 k += x7_put_v(b + k, cand[i].cfg_chain); k += x7_put_v(b + k, (unsigned)carried);
+                if (far) { k += x7_put_v(b + k, cand[i].lazy_far); k += x7_put_v(b + k, cand[i].lazy_gap); }
             }
         }
         k += x7_put_v(b + k, produced);
@@ -1766,7 +1772,7 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
     free(f.crc);
     if (r < 0) return VG_ERR;
     const int only7z = encoders == VGU_X_7Z;
-    if (!(encoders & (VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_MS | VGU_X_WZ | VGU_X_WISEC | VGU_X_MZ | VGU_X_IZ13C | VGU_X_IZ6H | VGU_X_CFZ | VGU_X_SEGZ))) {
+    if (!(encoders & (VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_MS | VGU_X_WZ | VGU_X_WISEC | VGU_X_MZ | VGU_X_IZ13C | VGU_X_IZ6H | VGU_X_CFZ | VGU_X_SEGZ | VGU_X_IZFAR))) {
         seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again, and no other exact encoder is known for it");
         return VG_ERR;
     }
@@ -1847,6 +1853,11 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
         int x = iz_candidates(a, 6, 0, (size_t)-1, used, produced, res, err, errlen);
         if (x) return x > 0 ? VG_OK : VG_ERR;
     }
+    /* (arc-winrarzip, ZIP 13) the far lazy rule's settings, the window carried */
+    if (encoders & VGU_X_IZFAR) {
+        int x = iz_candidates(a, 9, 0, (size_t)-1, used, produced, res, err, errlen);
+        if (x) return x > 0 ? VG_OK : VG_ERR;
+    }
     /* (arc-oldzip, WISE 4) Wise's configurations with the window carried, in mode 1 and then mode 2 */
     if (encoders & VGU_X_WISEC) {
         int x = iz_candidates(a, 4, 0, (size_t)-1, used, produced, res, err, errlen);
@@ -1872,7 +1883,7 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
         const char *tried[7] = { (encoders & VGU_X_7Z) ? "7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)" : NULL,
                                  !(encoders & VGU_X_GO) ? NULL : go ? "Go's compress/flate at any level"
                                                                     : "Go's compress/flate (the stream does not end as Go's do)",
-                                 (encoders & (VGU_X_IZIP | VGU_X_IZ6H)) ? "Info-ZIP's deflate" : NULL,
+                                 (encoders & (VGU_X_IZIP | VGU_X_IZ6H | VGU_X_IZFAR)) ? "Info-ZIP's deflate" : NULL,
                                  (encoders & VGU_X_WZ) ? "WinZip's deflate" : NULL,
                                  (encoders & VGU_X_WISEC) ? "Wise's deflate with the window carried" : NULL,
                                  (encoders & VGU_X_MZ) ? "miniz's deflate at any level" : NULL,
@@ -1979,15 +1990,17 @@ static int cf_body(const vg_reader *record, uint64_t at, uint64_t end, vgzcf_par
 static int iz_body(const vg_reader *record, uint64_t at, uint64_t end, int ms, dizip_params *p, uint64_t *produced, uint64_t *used,
                    unsigned *warm, int *carried, char *err, size_t errlen)
 {
-    unsigned char b[14 * 10];
+    unsigned char b[16 * 10];
     /* (MSZIP body version 2: the byte past a block's end and the warm-up before the sizes; arc-oldzip, Info-ZIP body
      * version 2: the configuration and the carried flag before the sizes) */
-    const int v2 = at < end && end <= record->size && urd(record, at, b, 1) == VG_OK && b[0] == 2;
-    const int nf = ms ? (v2 ? 5 : 3) : v2 ? 14 : 9;
+    unsigned char b0 = 0;
+    const int v2 = at < end && end <= record->size && urd(record, at, &b0, 1) == VG_OK && (b0 == 2 || (b0 == 3 && !ms));
+    const int v3 = v2 && b0 == 3;   /* (arc-winrarzip) Info-ZIP body version 3: version 2's fields and the far lazy rule's two */
+    const int nf = ms ? (v2 ? 5 : 3) : v3 ? 16 : v2 ? 14 : 9;
     *carried = 0;
     size_t n = end - at < sizeof b ? (size_t)(end - at) : sizeof b, i = 0;
     if (at > end || end > record->size || (n && urd(record, at, b, n) != VG_OK)) { seterr(err, errlen, "deflate: an Info-ZIP unit outside its record"); return VG_ERR; }
-    uint64_t v[14];
+    uint64_t v[16];
     for (int k = 0; k < nf; k++) {
         v[k] = 0;
         int ok = 0;
@@ -1999,7 +2012,7 @@ static int iz_body(const vg_reader *record, uint64_t at, uint64_t end, int ms, d
         if (!ok) { seterr(err, errlen, "deflate: an Info-ZIP unit that does not read"); return VG_ERR; }
     }
     if (i != end - at) { seterr(err, errlen, "deflate: an Info-ZIP unit longer than its fields"); return VG_ERR; }
-    if (v[0] != DIZIP_VERSION && v[0] != 2) { seterr(err, errlen, "deflate: an Info-ZIP unit of version %llu, which this build does not make", (unsigned long long)v[0]); return VG_ERR; }
+    if (v[0] != DIZIP_VERSION && v[0] != 2 && !(v3 && v[0] == 3)) { seterr(err, errlen, "deflate: an Info-ZIP unit of version %llu, which this build does not make", (unsigned long long)v[0]); return VG_ERR; }
     *warm = 0;   /* (body version 1: the history is the block before or none) */
     if (ms && v[0] == 2) {
         /* (the warm-up field: blocks of warm-up, plus 16 when a match is searched with exactly 3 bytes left) */
@@ -2015,7 +2028,11 @@ static int iz_body(const vg_reader *record, uint64_t at, uint64_t end, int ms, d
         *p = (dizip_params){ (uint32_t)v[1], (uint32_t)v[2], (uint32_t)v[3], (uint32_t)v[4], (uint32_t)v[5], 0, (uint32_t)v[6], 0, 0,
                              (uint32_t)v[7], (uint32_t)v[8], (uint32_t)v[9], (uint32_t)v[10] };
         *carried = (int)v[11];
-        *produced = v[12]; *used = v[13];
+        if (v3) {
+            if (v[12] > 32768 || v[13] > 32768 || !v[12]) { seterr(err, errlen, "deflate: an Info-ZIP unit whose far lazy rule does not read"); return VG_ERR; }
+            p->lazy_far = (uint32_t)v[12]; p->lazy_gap = (uint32_t)v[13];
+            *produced = v[14]; *used = v[15];
+        } else { *produced = v[12]; *used = v[13]; }
     } else {
         for (int k = 1; k <= 6; k++) if (v[k] > 255) { seterr(err, errlen, "deflate: an Info-ZIP unit whose parameters do not read"); return VG_ERR; }
         *p = (dizip_params){ (uint32_t)v[1], (uint32_t)v[2], (uint32_t)v[3], (uint32_t)v[4], (uint32_t)v[5], 0, (uint32_t)v[6], 0, 0 };
@@ -2807,11 +2824,11 @@ int vgu_check(vgu_cursor *c, const vg_reader *record, uint64_t rec_at, uint64_t 
         uint64_t produced, used;
         unsigned warm;
         int carried;
-        unsigned char b[14 * 10];
+        unsigned char b[16 * 10];
         size_t n = rec_end - (rec_at + 1) < sizeof b ? (size_t)(rec_end - (rec_at + 1)) : sizeof b, i = 0;
         if (urd(record, rec_at + 1, b, n) != VG_OK) { seterr(err, errlen, "deflate: a unit outside its record"); return VG_ERR; }
-        /* (MSZIP body version 2: two fields more; arc-oldzip, Info-ZIP body version 2: five more) */
-        const int nf = k == VGU_MSZIP ? (n && b[0] == 2 ? 5 : 3) : (n && b[0] == 2 ? 14 : 9);
+        /* (MSZIP body version 2: two fields more; arc-oldzip, Info-ZIP body version 2: five more; arc-winrarzip, 3: seven) */
+        const int nf = k == VGU_MSZIP ? (n && b[0] == 2 ? 5 : 3) : (n && b[0] == 3 ? 16 : n && b[0] == 2 ? 14 : 9);
         for (int f = 0; f < nf && i < n; f++) { while (i < n && (b[i] & 128)) i++; i++; }
         if (i > n) { seterr(err, errlen, "deflate: an Info-ZIP unit that does not read"); return VG_ERR; }
         return iz_body(record, rec_at + 1, rec_at + 1 + i, k == VGU_MSZIP, &p, &produced, &used, &warm, &carried, err, errlen);
@@ -2845,10 +2862,10 @@ int vgu_iz_carried(const vg_reader *record, uint64_t rec_at, uint64_t rec_end)
     uint64_t produced, used;
     unsigned warm;
     int carried = 0;
-    unsigned char b[14 * 10];
+    unsigned char b[16 * 10];
     size_t n = rec_end - (rec_at + 1) < sizeof b ? (size_t)(rec_end - (rec_at + 1)) : sizeof b, i = 0;
     if (urd(record, rec_at + 1, b, n) != VG_OK) return -1;
-    const int nf = n && b[0] == 2 ? 14 : 9;
+    const int nf = n && b[0] == 3 ? 16 : n && b[0] == 2 ? 14 : 9;
     for (int f = 0; f < nf && i < n; f++) { while (i < n && (b[i] & 128)) i++; i++; }
     if (i > n) return -1;
     if (iz_body(record, rec_at + 1, rec_at + 1 + i, 0, &p, &produced, &used, &warm, &carried, NULL, 0) != VG_OK) return -1;
