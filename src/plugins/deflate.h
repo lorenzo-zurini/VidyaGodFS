@@ -157,6 +157,8 @@ int vgd_cursor_read(vgd_cursor *c, uint64_t off, void *buf, size_t n, char *err,
  *              twice over, the window the whole first pass left carried into the second (Tribes 2's Wise installer); 0:
  *              zeros), the content size and the stream's size; the tail. Parameters only: the window is made from content
  *              the container holds.
+ *              BODY VERSION 3 (arc-winrarzip, ZIP 13): version 2's fields, then the far lazy rule's lazy_far and lazy_gap
+ *              (dizip.h), then the sizes.
  *   8  VGU_MSZIP   an MSZIP block Microsoft's compressor made (dizip.h, ms), made again exactly from the block before it
  *                  (its 32768 bytes of history, or none for a folder's first block): varints DIZIP_VERSION, the content
  *                  size, the stream's size; the tail. Only vgu_decode_exact_with writes kinds 7 and 8.
@@ -175,9 +177,13 @@ int vgd_cursor_read(vgd_cursor *c, uint64_t off, void *buf, size_t n, char *err,
  *                  the body is varints VGZCF_VERSION, level, windowBits, memLevel, strategy, nocap (1: longest_match's nice
  *                  length not cut to the lookahead), carried (1: the window starts as the image the container's streams
  *                  before left, vgu_unit.izwindow; 0: zeros), the content and stream sizes; then the tail. Parameters only.
+ *   11 VGU_SEGZ    (arc-winrarzip, 12-31) a stream of segments compressed apart, each by a fresh deflater ending with a sync
+ *                  flush, then 03 00 (dsegz.h: DotNetZip's parallel deflate): varints DSEGZ_VERSION, the engine (zfamily.h:
+ *                  4 or 5), level, memLevel, strategy, the segment size, the content and stream sizes, then each segment's
+ *                  compressed size (its restart points: layout); then the tail. Parameters only.
  */
 enum { VGU_TOKENS = 1, VGU_FAMILY = 2, VGU_MODEL = 3, VGU_7Z = 4, VGU_7ZX = 5, VGU_GOFL = 6, VGU_IZIP = 7, VGU_MSZIP = 8, VGU_MINIZ = 9,
-       VGU_CFZ = 10 };
+       VGU_CFZ = 10, VGU_SEGZ = 11 };
 
 typedef struct vgz_search vgz_search;   /* zfamily.h */
 
@@ -291,6 +297,15 @@ int vgu_decode_exact_7z(const vgu_decode_args *a, vgu_decode_result *res, char *
 #define VGU_X_MZ_LAST 512u /* with VGU_X_MZ: miniz's tried after every other encoder instead (a container whose stream before
                            was another encoder's: a refusal pays for miniz's twelve tries, a stream of the other encoder does
                            not; the unit is the same whichever comes first, unless two encoders make the stream) */
+#define VGU_X_SEGZ 65536u /* (arc-winrarzip, ZIP 13) a stream of 64 KiB segments compressed apart by zlib 1.1's ports (dsegz.h:
+                           DotNetZip's ParallelDeflateOutputStream; Dishonored's UDKRedis.zip), engine 5 then 4, level 9 first,
+                           memLevel 8, for a stream without history whose first sync marker ends its first 65,536 content bytes:
+                           a kind 11 unit; tried after Go's */
+#define VGU_X_IZFAR 131072u /* (arc-winrarzip, ZIP 13) Info-ZIP's deflate with the far lazy rule (dizip.h's lazy_far 16384 and lazy_gap
+                           1500), DEFL_UNDETERM and the window a->izwindow (carried from the streams before): level 9 (SWAT 4's
+                           SDK, zip 2.x for Win32), then level 6 with an 8 KiB literal buffer (Starsiege: Tribes' 2008 zips,
+                           Savage); a kind 7 unit of body version 3 (body version 2's fields, then lazy_far and lazy_gap before
+                           the sizes); tried after Tribes' setting (VGU_X_IZ13C) */
 int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decode_result *res, char *err, size_t errlen);
 
 /* Where a unit is, for an encoder. */
