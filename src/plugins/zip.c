@@ -2682,8 +2682,13 @@ const vg_plugin vg_plugin_zip12 = {
  * each compressed by a fresh deflater and end with a sync flush, which is a zlib full flush every 65,536 bytes (the full
  * flush forgets the window), then the empty last block of Z_FINISH. Found with zold.c's engine 5 run over each member:
  * all 82 equal (scripts kept in the arc-winrarzip report).
- * THE RECORD, layout ZIP/13, is ZIP/12's with the trailer "VGZIPR13" and family units that may name engines 4 and 5.
- * Only version 13 closes ZIP/13 records; a family unit of engine 4 or 5 in a record of an older layout is refused.
+ * (second round) and INFO-ZIP'S DEFLATE WITH THE FAR LAZY RULE (dizip.h's lazy_far 16384, lazy_gap 1500; deflate.h's
+ * VGU_X_IZFAR): SWAT 4's SDK zip (Info-ZIP zip 2.x for Win32, -9), Starsiege: Tribes' 286 zips and 130 of Savage's 132
+ * (level 6), DEFL_UNDETERM, the window carried, or none, or the window without the last 1 to 64 members; decode keeps the
+ * windows before the last 64 streams for it.
+ * THE RECORD, layout ZIP/13, is ZIP/12's with the trailer "VGZIPR13", units that may be of kind 11, family units that may
+ * name engines 4 and 5, and Info-ZIP units of body version 3. Only version 13 closes ZIP/13 records; any of those in a
+ * record of an older layout is refused.
  * record_kept: 0 for every kind it writes. Recognition and listing are version 12's. */
 static int zip13_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
@@ -2705,7 +2710,8 @@ const vg_plugin vg_plugin_zip13 = {
     VG_PLUGIN_ABI, "ZIP", 13,
     "PKZIP archive as version 12 (no fallback, cut short refused), each deflate stream made again exactly by the zlib "
     "family (zlib 1.1's ports among its engines: DotNetZip), 7-Zip's Deflate, Go's compress/flate, miniz's tdefl, "
-    "Info-ZIP's deflate, WinZip's or Cloudflare's zlib fork, or the archive refused",
+    "Info-ZIP's deflate (also with the far lazy rule of SWAT 4's and Tribes' zippers), WinZip's or Cloudflare's zlib "
+    "fork, or the archive refused",
     zip7_recognise, zip7_list, zip13_decode, zip13_encoded_size, zip13_encoder_open, zip2_encode, zip2_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */,
     .record_kept = zip13_record_kept
