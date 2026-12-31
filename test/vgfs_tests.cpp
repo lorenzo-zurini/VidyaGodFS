@@ -3132,10 +3132,11 @@ TEST(record_kept_segrec_counts_keep_and_the_plugins_kinds) {
 }
 
 TEST(record_kept_deflate_units_by_their_kind) {
-    for (uint8_t K = 0; K < 13; ++K) {   // (arc-deflatezoo: kinds 6 Go, 7 Info-ZIP and 8 Microsoft's MSZIP are exact too; arc-zipmakers: and 9, miniz's; arc-zipmakers2: and 10, Cloudflare's zlib; arc-winrarzip: and 11, segments compressed apart; 12 is no kind)
+    for (uint8_t K = 0; K < 17; ++K) {   // (arc-deflatezoo: kinds 6 Go, 7 Info-ZIP and 8 Microsoft's MSZIP are exact too; arc-zipmakers: and 9, miniz's; arc-zipmakers2: and 10, Cloudflare's zlib; arc-winrarzip: and 11, segments compressed apart; arc-zipgame: and 12, Far Cry's packer, 13, Info-ZIP with its own distance limit, and 15, PKZIP 2.50; 14 and 16 are no kind)
         std::vector<uint8_t> U = { 0, 0, K, 9, 9, 9, 9 };
         vg_reader R = rkReader(U);
-        const uint64_t Want = (K == VGU_FAMILY || K == VGU_7ZX || K == VGU_GOFL || K == VGU_IZIP || K == VGU_MSZIP || K == VGU_MINIZ || K == VGU_CFZ || K == VGU_SEGZ) ? 0
+        const uint64_t Want = (K == VGU_FAMILY || K == VGU_7ZX || K == VGU_GOFL || K == VGU_IZIP || K == VGU_MSZIP || K == VGU_MINIZ || K == VGU_CFZ || K == VGU_SEGZ ||
+                               K == VGU_ZFAR || K == VGU_IZFW || K == VGU_PK25) ? 0
                             : (K == VGU_TOKENS || K == VGU_MODEL || K == VGU_7Z) ? 5 : UINT64_MAX;
         CHECK(vgu_record_kept(&R, 2, 5) == Want);
         CHECK(vgu_record_kept(&R, 2, 0) == UINT64_MAX);                        // no unit
