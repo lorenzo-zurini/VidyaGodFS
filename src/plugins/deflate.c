@@ -19,6 +19,7 @@
 #include "zcf.h"
 #include "dsegz.h"
 #include "zfar.h"
+#include "dpk25.h"
 
 #include <zlib.h>
 
@@ -1578,6 +1579,62 @@ static int fz_candidates(const vgu_decode_args *a, uint64_t used, uint64_t produ
     return 0;
 }
 
+/* ---- unit kind 15: PKZIP 2.50 for Win32, normal setting, one block, exact (dpk25.h; arc-zipgame, ZIP 14) ----------- */
+
+/* the content of the stream [a->at, a->at + used): `produced` bytes in a malloc'd buffer, NULL when it does not inflate to
+ * that (or out of memory, *oom set) */
+static uint8_t *pk_content(const vgu_decode_args *a, uint64_t used, uint64_t produced, int *oom)
+{
+    *oom = 0;
+    if (produced > ((uint64_t)1 << 31)) return NULL;
+    x7infl *f = malloc(sizeof *f);
+    uint8_t *b = malloc(produced ? (size_t)produced : 1);
+    if (!f || !b || x7infl_open(f, a->container, a->at, used)) { if (f) x7infl_close(f); free(f); free(b); *oom = 1; return NULL; }
+    int ok = x7infl_pull(f, b, (size_t)produced) == 0 && f->produced == produced;
+    x7infl_close(f);
+    free(f);
+    if (!ok) { free(b); return NULL; }
+    return b;
+}
+
+/* PKZIP 2.50's normal setting: its unit written, 1; not its stream, 0; -1 */
+static int pk_candidates(const vgu_decode_args *a, uint64_t used, uint64_t produced, vgu_decode_result *res, char *err, size_t errlen)
+{
+    int oom;
+    uint8_t *in = pk_content(a, used, produced, &oom);
+    if (!in) { if (oom) { seterr(err, errlen, "deflate: out of memory"); return -1; } return 0; }
+    vgpk25_params p = { 0 };
+    uint8_t *o = NULL;
+    size_t on = 0;
+    char why[160];
+    int r = vgpk25_encode(&p, in, (size_t)produced, &o, &on, why, sizeof why);
+    free(in);
+    if (r < 0) { seterr(err, errlen, "deflate: out of memory"); return -1; }
+    int same = r == 1 && on == used;
+    unsigned char cmp[4096];
+    for (uint64_t i = 0; same && i < used;) {
+        size_t k = used - i < sizeof cmp ? (size_t)(used - i) : sizeof cmp;
+        if (urd(a->container, a->at + i, cmp, k) != VG_OK || memcmp(cmp, o + i, k) != 0) same = 0;
+        i += k;
+    }
+    free(o);
+    if (!same) return 0;
+    unsigned char b[1 + 4 * 10];
+    size_t k = 0;
+    b[k++] = VGU_PK25;
+    k += x7_put_v(b + k, VGPK25_VERSION);
+    k += x7_put_v(b + k, p.setting);
+    k += x7_put_v(b + k, produced);
+    k += x7_put_v(b + k, used);
+    if (a->record->write(a->record->ctx, b, k) != VG_OK) { seterr(err, errlen, "deflate: the record cannot be written"); return -1; }
+    if (put_tail(a, used, err, errlen) != VG_OK) return -1;
+    res->used = used;
+    res->produced = produced;
+    res->record_end = a->record_at + k + (a->n - used);
+    res->kind = VGU_PK25;
+    return 1;
+}
+
 /* ---- unit kinds 7 and 8: Info-ZIP's deflate and Microsoft's MSZIP, exact (dizip.h) -------------------------------- */
 
 /* a pull of history bytes (MSZIP: the block before) and then the stream's inflated bytes, inflated with that history */
@@ -1910,7 +1967,7 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
     if (r < 0) return VG_ERR;
     const int only7z = encoders == VGU_X_7Z;
     if (!(encoders & (VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_MS | VGU_X_WZ | VGU_X_WISEC | VGU_X_MZ | VGU_X_IZ13C | VGU_X_IZ6H | VGU_X_CFZ | VGU_X_SEGZ | VGU_X_IZFAR |
-                      VGU_X_ZFAR | VGU_X_IZFW | VGU_X_IZ6U))) {
+                      VGU_X_ZFAR | VGU_X_IZFW | VGU_X_IZ6U | VGU_X_PK25))) {
         seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again, and no other exact encoder is known for it");
         return VG_ERR;
     }
@@ -2025,6 +2082,11 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
         int x = izfw_candidates(a, used, produced, res, err, errlen);
         if (x) return x > 0 ? VG_OK : VG_ERR;
     }
+    /* (arc-zipgame, ZIP 14) PKZIP 2.50 for Win32's normal setting, one block */
+    if (encoders & VGU_X_PK25) {
+        int x = pk_candidates(a, used, produced, res, err, errlen);
+        if (x) return x > 0 ? VG_OK : VG_ERR;
+    }
     if ((encoders & VGU_X_MZ) && (encoders & VGU_X_MZ_LAST)) {
         int m = mz_candidates(a, used, produced, res, err, errlen);
         if (m) return m > 0 ? VG_OK : VG_ERR;
@@ -2032,7 +2094,7 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
     if (only7z) seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again, nor 7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)");
     else {
         /* (each encoder tried, named once) */
-        const char *tried[8] = { (encoders & VGU_X_7Z) ? "7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)" : NULL,
+        const char *tried[9] = { (encoders & VGU_X_7Z) ? "7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)" : NULL,
                                  !(encoders & VGU_X_GO) ? NULL : go ? "Go's compress/flate at any level"
                                                                     : "Go's compress/flate (the stream does not end as Go's do)",
                                  (encoders & (VGU_X_IZIP | VGU_X_IZ6H | VGU_X_IZFAR | VGU_X_IZ6U | VGU_X_IZFW)) ? "Info-ZIP's deflate" : NULL,
@@ -2040,9 +2102,10 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
                                  (encoders & VGU_X_WISEC) ? "Wise's deflate with the window carried" : NULL,
                                  (encoders & VGU_X_MZ) ? "miniz's deflate at any level" : NULL,
                                  (encoders & VGU_X_CFZ) ? "Cloudflare's zlib" : NULL,
-                                 (encoders & VGU_X_ZFAR) ? "Far Cry's level1.pak packer" : NULL };
+                                 (encoders & VGU_X_ZFAR) ? "Far Cry's level1.pak packer" : NULL,
+                                 (encoders & VGU_X_PK25) ? "PKZIP 2.50's normal setting in one block" : NULL };
         seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again");
-        for (int i = 0; i < 8; i++) {
+        for (int i = 0; i < 9; i++) {
             size_t L = strlen(err);
             if (tried[i] && L + strlen(tried[i]) + 8 < errlen) snprintf(err + L, errlen - L, ", nor %s", tried[i]);
         }
@@ -2171,6 +2234,22 @@ static int fz_body(const vg_reader *record, uint64_t at, uint64_t end, vgzfar_pa
     if (!vgzfar_valid(p)) { seterr(err, errlen, "deflate: a Far Cry packer unit whose setting this build does not make"); return VG_ERR; }
     *produced = v[7];
     *used = v[8];
+    return VG_OK;
+}
+
+/* (arc-zipgame) a kind 15 body at record [at, end) */
+static int pk_body(const vg_reader *record, uint64_t at, uint64_t end, vgpk25_params *p, uint64_t *produced, uint64_t *used,
+                   char *err, size_t errlen)
+{
+    uint64_t v[4];
+    if (zg_fields(record, at, end, 4, v, "PKZIP 2.50", err, errlen) != VG_OK) return VG_ERR;
+    if (v[0] != VGPK25_VERSION) { seterr(err, errlen, "deflate: a PKZIP 2.50 unit of version %llu, which this build does not make", (unsigned long long)v[0]); return VG_ERR; }
+    if (v[1] > 255) { seterr(err, errlen, "deflate: a PKZIP 2.50 unit whose setting this build does not make"); return VG_ERR; }
+    p->setting = (uint32_t)v[1];
+    if (!vgpk25_valid(p)) { seterr(err, errlen, "deflate: a PKZIP 2.50 unit whose setting this build does not make"); return VG_ERR; }
+    if (v[2] > ((uint64_t)1 << 31)) { seterr(err, errlen, "deflate: a PKZIP 2.50 unit larger than this build makes"); return VG_ERR; }
+    *produced = v[2];
+    *used = v[3];
     return VG_OK;
 }
 
@@ -3013,6 +3092,35 @@ static int fzcur_read(fzcur *c, uint64_t off, unsigned char *o, size_t n, char *
     return VG_OK;
 }
 
+/* (arc-zipgame, ZIP 14) the cursor over a kind 15 unit: the whole stream made once from the content (one block, so its
+ * content is at most a few MiB), then read from memory */
+typedef struct pkcur {
+    const vg_reader *content;
+    uint64_t content_at, content_n, used;
+    vgpk25_params p;
+    uint8_t *out;
+    size_t outn;
+    int bad;
+} pkcur;
+static void pkcur_reset(pkcur *c) { free(c->out); c->out = NULL; c->outn = 0; }
+static void pkcur_free(pkcur *c) { if (c) { pkcur_reset(c); free(c); } }
+static int pkcur_read(pkcur *c, uint64_t off, unsigned char *o, size_t n, char *err, size_t errlen)
+{
+    if (!c->out) {
+        uint8_t *in = malloc(c->content_n ? (size_t)c->content_n : 1);
+        if (!in) { seterr(err, errlen, "deflate: out of memory"); return VG_ERR; }
+        if (c->content_n && urd(c->content, c->content_at, in, (size_t)c->content_n) != VG_OK) { free(in); seterr(err, errlen, "deflate: the content does not read"); return VG_ERR; }
+        char why[160];
+        int r = vgpk25_encode(&c->p, in, (size_t)c->content_n, &c->out, &c->outn, why, sizeof why);
+        free(in);
+        if (r != 1) { c->out = NULL; seterr(err, errlen, r < 0 ? "deflate: out of memory" : "deflate: PKZIP 2.50's encoder does not make this content's stream"); return VG_ERR; }
+        if (c->outn != c->used) { pkcur_reset(c); seterr(err, errlen, "deflate: the PKZIP 2.50 stream is not as long as its record says"); return VG_ERR; }
+    }
+    if (off > c->outn || n > c->outn - off) { seterr(err, errlen, "deflate: a read past the PKZIP 2.50 stream"); return VG_ERR; }
+    memcpy(o, c->out + off, n);
+    return VG_OK;
+}
+
 struct vgu_cursor {
     vgd_cursor *tok;
     vgz_cursor *fam;
@@ -3024,6 +3132,7 @@ struct vgu_cursor {
     cfcur *cf;                      /* (arc-zipmakers2) made at the first Cloudflare zlib unit */
     szcur *sz;                      /* (arc-winrarzip) made at the first segments unit */
     fzcur *fz;                      /* (arc-zipgame) made at the first Far Cry packer unit */
+    pkcur *pk;                      /* (arc-zipgame, ZIP 14) made at the first PKZIP 2.50 unit */
     dzcur *dz;                      /* made at the first Info-ZIP or MSZIP unit */
     const vg_reader *content, *record;
     vgu_unit u;
@@ -3058,6 +3167,7 @@ void vgu_cursor_free(vgu_cursor *c)
     cfcur_free(c->cf);
     szcur_free(c->sz);
     fzcur_free(c->fz);
+    pkcur_free(c->pk);
     dzcur_free(c->dz);
     free(c);
 }
@@ -3117,6 +3227,17 @@ int vgu_check(vgu_cursor *c, const vg_reader *record, uint64_t rec_at, uint64_t 
         dsegz_params p;
         uint64_t produced, used, ns, end;
         return sz_body(record, rec_at + 1, rec_end, &p, &produced, &used, NULL, &ns, &end, err, errlen);
+    }
+    if (k == VGU_PK25) {
+        /* (arc-zipgame, ZIP 14) the body is read up to its own last field: 4 varints */
+        unsigned char b[4 * 10];
+        size_t n = rec_end - (rec_at + 1) < sizeof b ? (size_t)(rec_end - (rec_at + 1)) : sizeof b, i = 0;
+        if (urd(record, rec_at + 1, b, n) != VG_OK) { seterr(err, errlen, "deflate: a unit outside its record"); return VG_ERR; }
+        for (int f = 0; f < 4 && i < n; f++) { while (i < n && (b[i] & 128)) i++; i++; }
+        if (i > n) { seterr(err, errlen, "deflate: a unit of kind %u that does not read", k); return VG_ERR; }
+        uint64_t produced, used;
+        vgpk25_params p;
+        return pk_body(record, rec_at + 1, rec_at + 1 + i, &p, &produced, &used, err, errlen);
     }
     if (k == VGU_ZFAR || k == VGU_IZFW) {
         /* (arc-zipgame) the body is read up to its own last field: 9 varints (kind 12) or 14 (kind 13) */
@@ -3344,6 +3465,21 @@ int vgu_cursor_open(vgu_cursor *c, const vg_reader *content, const vg_reader *re
             c->fz->snap_next = GO_SPACING;
             c->fz->bad = 0;
         }
+    } else if (k == VGU_PK25) {
+        vgpk25_params p;
+        uint64_t produced, used;
+        if (u->hist_n) { seterr(err, errlen, "deflate: a PKZIP 2.50 unit with history"); return VG_ERR; }
+        if (u->izwindow) { seterr(err, errlen, "deflate: a PKZIP 2.50 unit given a carried window"); return VG_ERR; }
+        if (pk_body(record, u->rec_at + 1, c->body_end, &p, &produced, &used, err, errlen) != VG_OK) return VG_ERR;
+        if (produced != u->content_n || used != u->used) { seterr(err, errlen, "deflate: a PKZIP 2.50 unit whose sizes are not its container's"); return VG_ERR; }
+        if (!c->pk && !(c->pk = calloc(1, sizeof *c->pk))) { seterr(err, errlen, "deflate: out of memory"); return VG_ERR; }
+        if (c->pk->content != content || c->pk->content_at != u->content_at || c->pk->content_n != u->content_n || c->pk->used != used ||
+            memcmp(&c->pk->p, &p, sizeof p) != 0 || c->pk->bad) {
+            pkcur_reset(c->pk);
+            c->pk->content = content; c->pk->content_at = u->content_at; c->pk->content_n = u->content_n; c->pk->used = used;
+            c->pk->p = p;
+            c->pk->bad = 0;
+        }
     } else if (k == VGU_IZFW) {
         /* (arc-zipgame) Info-ZIP's deflate with a distance limit of its own, the window starting as zeros: the Info-ZIP cursor */
         dizip_params p;
@@ -3436,6 +3572,8 @@ int vgu_cursor_read(vgu_cursor *c, uint64_t off, void *buf, size_t n, char *err,
                 if (szcur_read(c->sz, off, o, k, err, errlen) != VG_OK) { c->sz->bad = 1; return VG_ERR; }
             } else if (c->kind == VGU_ZFAR) {
                 if (fzcur_read(c->fz, off, o, k, err, errlen) != VG_OK) { c->fz->bad = 1; return VG_ERR; }
+            } else if (c->kind == VGU_PK25) {
+                if (pkcur_read(c->pk, off, o, k, err, errlen) != VG_OK) { c->pk->bad = 1; return VG_ERR; }
             } else if (c->kind == VGU_IZIP || c->kind == VGU_MSZIP || c->kind == VGU_IZFW) {
                 if (dzcur_read(c->dz, off, o, k, err, errlen) != VG_OK) { c->dz->bad = 1; return VG_ERR; }
             } else {

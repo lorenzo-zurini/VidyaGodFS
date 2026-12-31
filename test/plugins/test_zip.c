@@ -146,7 +146,7 @@ static int enc_range(void *e, uint64_t at, unsigned char *out, size_t n)
 /* What a record's index says about its streams (either version's layout), read here only to report and to aim reads. */
 static uint64_t rd64t(const unsigned char *p) { uint64_t v = 0; for (int i = 7; i >= 0; --i) v = v << 8 | p[i]; return v; }
 typedef struct sinfo { uint64_t data_at, csize, rec_at, rec_n, cp_first, ncp, hdr; int kind, cipher; } sinfo;
-typedef struct rinfo { sinfo *s; uint64_t ns, ncp, deflated, family, family_csize, family_rec, encrypted, raw, x7, go, iz, ms, mz, cf; uint64_t sz, e5; uint64_t *obit; uint8_t *mode;
+typedef struct rinfo { sinfo *s; uint64_t ns, ncp, deflated, family, family_csize, family_rec, encrypted, raw, x7, go, iz, ms, mz, cf; uint64_t sz, e5, pk; uint64_t *obit; uint8_t *mode;
                        uint64_t nd, nd_bytes, nd_at; size_t nd_gap_at, nd_gap_len; } rinfo;   /* (ZIP 5) the damaged ranges */
 static uint64_t cp_modes[3];
 
@@ -186,7 +186,8 @@ static int read_rinfo(const ptest_buf *record, rinfo *ri)
                                  memcmp(record->p + record->n - 40, "VGZIPRC8", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC9", 8) == 0 ||
                                  memcmp(record->p + record->n - 40, "VGZIPR10", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPR11", 8) == 0 ||
                                  memcmp(record->p + record->n - 40, "VGZIPR12", 8) == 0 ||
-                                 memcmp(record->p + record->n - 40, "VGZIPR13", 8) == 0);
+                                 memcmp(record->p + record->n - 40, "VGZIPR13", 8) == 0 ||
+                                 memcmp(record->p + record->n - 40, "VGZIPR14", 8) == 0);   /* (arc-zipgame: ZIP 14) */
     int v4 = v5 || (record->n >= 40 && memcmp(record->p + record->n - 40, "VGZIPRC4", 8) == 0);
     if (record->n >= 40 && (memcmp(record->p + record->n - 40, "VGZIPRC2", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC3", 8) == 0 || v4)) {
         const unsigned char *t = record->p + record->n - 40;
@@ -235,6 +236,7 @@ static int read_rinfo(const ptest_buf *record, rinfo *ri)
             if (S->kind == 9) ri->mz++;   /* (arc-zipmakers) miniz's */
             if (S->kind == 10) ri->cf++;   /* (arc-zipmakers2) Cloudflare's zlib */
             if (S->kind == 11) ri->sz++;   /* (arc-winrarzip) segments compressed apart */
+            if (S->kind == 15) ri->pk++;   /* (arc-zipgame, ZIP 14) PKZIP 2.50's normal setting */
             if (S->kind == 2 && S->rec_at + 5 < record->n && (record->p[S->rec_at + 5] >> 4 & 7) == VGZ_ENGINE_ZLIB11T) ri->e5++;
             data_end = S->data_at + S->csize; rec_at += S->rec_n;
         }
