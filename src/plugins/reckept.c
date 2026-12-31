@@ -10,7 +10,7 @@ uint64_t vgu_record_kept(const vg_reader *record, uint64_t rec_at, uint64_t n)
     if (n == 0 || rec_at > record->size || n > record->size - rec_at || record->read(record->ctx, rec_at, &k, 1) != VG_OK)
         return UINT64_MAX;
     switch (k) {
-    case VGU_FAMILY: case VGU_7ZX: case VGU_GOFL: case VGU_IZIP: case VGU_MSZIP: case VGU_MINIZ: case VGU_CFZ: return 0;   /* (VGU_CFZ, arc-zipmakers2: Cloudflare's zlib made exactly; VGU_7ZX, arc-7zdeflate: 7-Zip's Deflate made exactly; VGU_GOFL, arc-deflatezoo: Go's compress/flate made exactly; VGU_MINIZ, arc-zipmakers: miniz's tdefl made exactly: parameters and sizes) */
+    case VGU_FAMILY: case VGU_7ZX: case VGU_GOFL: case VGU_IZIP: case VGU_MSZIP: case VGU_MINIZ: case VGU_CFZ: case VGU_SEGZ: return 0;   /* (VGU_CFZ, arc-zipmakers2: Cloudflare's zlib made exactly; VGU_7ZX, arc-7zdeflate: 7-Zip's Deflate made exactly; VGU_GOFL, arc-deflatezoo: Go's compress/flate made exactly; VGU_MINIZ, arc-zipmakers: miniz's tdefl made exactly: parameters and sizes) */
     case VGU_TOKENS: case VGU_MODEL: case VGU_7Z: return n;
     default: return UINT64_MAX;
     }
