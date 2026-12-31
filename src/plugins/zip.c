@@ -1293,7 +1293,7 @@ typedef struct z2index {
     int v10;                   /* (arc-oldzip) a ZIP 10 (or ZIP 11) record: and Info-ZIP units of body version 2 (WinZip's), carried */
     int v11;                   /* (arc-zipmakers) a ZIP 11 record: and miniz's units (kind 9) */
     int v12;                   /* (arc-zipmakers2) a ZIP 12 record: and Cloudflare's zlib units (kind 10) */
-    int v13;                   /* (arc-winrarzip) a ZIP 13 record: and family units of engines 4 and 5 (zlib 1.1's ports) */
+    int v13;                   /* a ZIP 13 record: (arc-winrarzip) family units of engines 4 and 5 (zlib 1.1's ports), segments units (kind 11) and Info-ZIP units of body version 3; (arc-zipgame) Far Cry's packer's units (kind 12) and Info-ZIP's with its own distance limit (kind 13) */
     z2s *s;
     vgd_checkpoint *cp;
     uint32_t nkeys;
@@ -1385,6 +1385,10 @@ static void put_index2(vbuf *b, const z2index *x, int ver)
 
 /* want: 4, a ZIP 4 record (the encoder of version 4); 5, a ZIP 5 record (version 5's); 6, a ZIP 6 record (version
  * 6's); else a ZIP 2 or ZIP 3 one */
+/* (arc-zipgame) ZIP 13's exact encoders beyond ZIP 12's: Info-ZIP's level 6 with a 16 KiB literal buffer and
+ * DEFL_UNDETERM, Far Cry's level1.pak packer (unit kind 12) and Info-ZIP's with the full distance limit (kind 13) */
+#define ZIP13_ZIPGAME (VGU_X_IZ6U | VGU_X_ZFAR | VGU_X_IZFW)
+
 static int read_trailer2(const vg_reader *record, z2index *x, int want, char *err, size_t errlen)
 {
     unsigned char t[TRAILER2];
@@ -1833,9 +1837,9 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
         /* (version 5: the zlib family or nothing) */
         /* (version 11) miniz's tried early while the streams before were miniz's or the family's, else last */
         /* (version 12) and Cloudflare's zlib, last, or first while the stream before was its */
-        /* (version 13, arc-winrarzip: the one place it adds its encoders) */
+        /* (version 13: the one place it adds its encoders, arc-winrarzip's ZIP13_WINRARZIP and arc-zipgame's ZIP13_ZIPGAME) */
         int dres = ver >= 12 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ | VGU_X_IZ13C | VGU_X_MZ | (mz_late ? VGU_X_MZ_LAST : 0) |
-                                                        VGU_X_CFZ | (cf_first ? VGU_X_CFZ_FIRST : 0) | (ver >= 13 ? ZIP13_WINRARZIP : 0u), &res, why, sizeof why)
+                                                        VGU_X_CFZ | (cf_first ? VGU_X_CFZ_FIRST : 0) | (ver >= 13 ? (ZIP13_WINRARZIP | ZIP13_ZIPGAME) : 0u), &res, why, sizeof why)
                  : ver >= 11 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ | VGU_X_IZ13C | VGU_X_MZ | (mz_late ? VGU_X_MZ_LAST : 0), &res, why, sizeof why)
                  : ver >= 10 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ, &res, why, sizeof why)
                  : ver >= 8 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP, &res, why, sizeof why)
@@ -2054,7 +2058,8 @@ static void *encoder_open_v(const vg_reader *content, const vg_reader *record, i
         unsigned char kind = 0;
         if (e->x.v5 && (rd(record, s->rec_at, &kind, 1) != VG_OK ||
                         (kind != VGU_FAMILY && !(e->x.v6 && kind == VGU_7ZX) && !(e->x.v8 && (kind == VGU_GOFL || kind == VGU_IZIP)) &&
-                         !(e->x.v11 && kind == VGU_MINIZ) && !(e->x.v12 && kind == VGU_CFZ) && !(e->x.v13 && kind == VGU_SEGZ)))) {
+                         !(e->x.v11 && kind == VGU_MINIZ) && !(e->x.v12 && kind == VGU_CFZ) &&
+                         !(e->x.v13 && (kind == VGU_SEGZ || kind == VGU_ZFAR || kind == VGU_IZFW))))) {
             /* (ZIP 5) only the zlib family's units, (ZIP 6) and 7-Zip's exact ones: a token, model or 7-Zip emulation
              * unit is a fallback, never closed here */
             if (e->x.v6)
@@ -2669,13 +2674,14 @@ const vg_plugin vg_plugin_zip12 = {
     .record_kept = zip12_record_kept
 };
 
-/* VERSION 13 (arc-winrarzip, 31 December): version 12 (every exact path of versions 5 to 12: stored members, the zlib
- * family with its engine 3, 7-Zip's Deflate, Go's compress/flate, miniz's tdefl, Info-ZIP's deflate, Tribes' Info-ZIP
- * setting and WinZip's with the window carried, Cloudflare's zlib fork, damaged members as "<path>.deflate", the game
- * keys, zip64, descriptors, bytes before the archive, unknown keys and methods refused, the cut-short refusal) and the
- * zlib family's ENGINES 4 AND 5 (zfamily.h: zlib 1.1's decisions, and with the block truncation tried every 8192
- * symbols), searched after the family's other engines.
- * WHAT MADE THEM. Dishonored's UDKRedis.zip (appended to Binaries/Redist/UE3Redist.exe; "made by 4.5", NTFS times in both
+/* VERSION 13 (31 December): version 12 (every exact path of versions 5 to 12: stored members, the zlib family with its
+ * engine 3, 7-Zip's Deflate, Go's compress/flate, miniz's tdefl, Info-ZIP's deflate, Tribes' Info-ZIP setting and WinZip's
+ * with the window carried, Cloudflare's zlib fork, damaged members as "<path>.deflate", the game keys, zip64, descriptors,
+ * bytes before the archive, unknown keys and methods refused, the cut-short refusal) and more exact deflate encoders.
+ * Two agents add to it on their own branches (arc-zipgame, arc-winrarzip); the coordinator merges them into one ZIP 13 whose
+ * encoders are the union: each adds its bits to ZIP13_* above, the one place where version 13 differs in what it tries.
+ * (arc-winrarzip) the zlib family's ENGINES 4 AND 5 (zfamily.h: zlib 1.1's decisions, and with the block truncation tried
+ * every 8192 symbols), searched after the family's other engines. WHAT MADE THEM. Dishonored's UDKRedis.zip (appended to Binaries/Redist/UE3Redist.exe; "made by 4.5", NTFS times in both
  * headers: DotNetZip). DotNetZip's Ionic.Zlib is a port of jzlib, which keeps zlib 1.1's _tr_tally whole: the block
  * truncation test runs every 8192 symbols. Every one of the 82 deflated members is level 9, memLevel 8, made by engine 5:
  * 70 as one stream, the 12 of 512 KiB or more by DotNetZip's ParallelDeflateOutputStream, whose 64 KiB segments are
@@ -2686,10 +2692,21 @@ const vg_plugin vg_plugin_zip12 = {
  * VGU_X_IZFAR): SWAT 4's SDK zip (Info-ZIP zip 2.x for Win32, -9), Starsiege: Tribes' 286 zips and 130 of Savage's 132
  * (level 6), DEFL_UNDETERM, the window carried, or none, or the window without the last 1 to 64 members; decode keeps the
  * windows before the last 64 streams for it.
- * THE RECORD, layout ZIP/13, is ZIP/12's with the trailer "VGZIPR13", units that may be of kind 11, family units that may
- * name engines 4 and 5, and Info-ZIP units of body version 3. Only version 13 closes ZIP/13 records; any of those in a
- * record of an older layout is refused.
- * record_kept: 0 for every kind it writes. Recognition and listing are version 12's. */
+ * (arc-zipgame) Far Cry's level1.pak files (2004, three makers besides PKZIP's):
+ *   - Levels/Carrier, Cooler and Training (made by 2.0, flags 2, internal attribute 1, external 0x81800020): zlib 1.0's
+ *     deflate at level 9 and memLevel 9 with a lazy rule of its own (zfar.h: a far match one byte longer does not replace
+ *     a pending one when it reaches 1500 or more farther back): unit kind 12 (VGU_X_ZFAR);
+ *   - Levels/Rebellion (flags 0, internal attribute 1): Info-ZIP's deflate with WinZip's "normal" configuration, hash and
+ *     literal bits 15, DEFL_UNDETERM, zeros before each member and matches reaching up to 32768 back where Info-ZIP's stop
+ *     at 32506: unit kind 13 (VGU_X_IZFW; dizip.h's max_dist);
+ *   - Levels/Treehouse's hidetreehouse.bai (its other members are already exact): Info-ZIP's level 6 with hash bits 15, a
+ *     16 KiB literal buffer and DEFL_UNDETERM: a kind 7 unit of body version 1 (VGU_X_IZ6U).
+ * THE RECORD, layout ZIP/13, is ZIP/12's with the trailer "VGZIPR13", units that may be of kinds 11, 12 and 13 (their bodies
+ * in deflate.h), family units that may name engines 4 and 5, and Info-ZIP units of body version 3. Only version 13 closes
+ * ZIP/13 records; ZIP 12 refuses them, and any of those in a record of an older layout. Seeking in a kind 12 or 13 unit: the
+ * stream is made from its start (or from the cursor's copies of the encoder's state, kept every MiB of output); no restart
+ * point inside a stream. record_kept: 0 for every kind it writes. Recognition and listing are version 12's (version 7's):
+ * the converter needs nothing new. */
 static int zip13_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     uint64_t need;
@@ -2710,8 +2727,8 @@ const vg_plugin vg_plugin_zip13 = {
     VG_PLUGIN_ABI, "ZIP", 13,
     "PKZIP archive as version 12 (no fallback, cut short refused), each deflate stream made again exactly by the zlib "
     "family (zlib 1.1's ports among its engines: DotNetZip), 7-Zip's Deflate, Go's compress/flate, miniz's tdefl, "
-    "Info-ZIP's deflate (also with the far lazy rule of SWAT 4's and Tribes' zippers), WinZip's or Cloudflare's zlib "
-    "fork, or the archive refused",
+    "Info-ZIP's deflate (also with the far lazy rule of SWAT 4's and Tribes' zippers), WinZip's, Cloudflare's zlib fork "
+    "or the makers of Far Cry's level paks, or the archive refused",
     zip7_recognise, zip7_list, zip13_decode, zip13_encoded_size, zip13_encoder_open, zip2_encode, zip2_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */,
     .record_kept = zip13_record_kept

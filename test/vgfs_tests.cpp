@@ -22305,6 +22305,63 @@ TEST(arc_winrarzip_zip13_dotnetzip_through_the_host) {
     CHECK(Z12 && Z12->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::strstr(E, "no setting of the zlib family"));
 }
 
+// (arc-zipgame) ZIP 13: a Far Cry level1.pak member through the host. Its stream is Far Cry's packer's (zlib 1.0 at level 9,
+// memLevel 9, a far match one byte longer not taken when it reaches 1500 or more farther back: zfar.h, unit kind 12), on a text
+// with the decisions planted where only that rule makes the stream; ZIP 12 refuses it.
+TEST(arc_zipgame_zip13_far_cry_through_the_host) {
+    std::mt19937 R(1231);
+    std::string T;
+    static const char *const W[] = { "<Entity ", "Name=\"", "Pos=\"", "0,0,0\" ", "Angles=\"", "/>\r\n", "Layer=\"", "Main\" " };
+    while (T.size() < 40000) T += W[R() % 8];
+    T.resize(40000);
+    static const size_t PP[3] = { 36000, 38000, 39000 }, D1[3] = { 300, 100, 17000 }, D2[3] = { 20000, 12000, 18600 };
+    for (int K = 0; K < 3; ++K) {
+        char *P0 = &T[PP[K]];
+        const char S[7] = { char(0xA1), char(0xB2 + K), char(0xC3), char(0xD4), char(0xE5), char(0xF6), char(0x87) };
+        std::memcpy(P0, S, 7);
+        char *A = P0 - D1[K], *B = P0 + 1 - D2[K];
+        std::memcpy(A, S, 4); A[4] = char(0x99);
+        std::memcpy(B, S + 1, 5); B[5] = char(0x98);
+    }
+    auto Far = [&](unsigned Gap) {
+        std::vector<uint8_t> O(T.size() * 2);
+        vgzold *H = vgzold_new_far(9, 15, 9, 0, 0, Gap);
+        const unsigned char *Ip = (const unsigned char *)T.data(); unsigned In = unsigned(T.size()), On = unsigned(O.size()); unsigned char *Op = O.data();
+        if (H) vgzold_deflate(H, &Ip, &In, &Op, &On, 4);
+        O.resize(H ? size_t(Op - O.data()) : 0);
+        vgzold_free(H);
+        return O;
+    };
+    const std::vector<uint8_t> S = Far(1500), S0 = Far(0);
+    CHECK(!S.empty() && S != S0);
+    auto L16 = [](std::vector<uint8_t> &V, unsigned Y) { V.push_back(uint8_t(Y)); V.push_back(uint8_t(Y >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(Y >> (8 * I))); };
+    const std::string Name = "mission_carrier.xml";
+    const uint32_t Crc = uint32_t(crc32(0, (const Bytef *)T.data(), uInt(T.size())));
+    std::vector<uint8_t> Z, Cd;
+    L32(Z, 0x04034b50); L16(Z, 20); L16(Z, 2); L16(Z, 8); L16(Z, 0x6196); L16(Z, 0x3050); L32(Z, Crc);
+    L32(Z, uint32_t(S.size())); L32(Z, uint32_t(T.size())); L16(Z, unsigned(Name.size())); L16(Z, 0);
+    Z.insert(Z.end(), Name.begin(), Name.end()); Z.insert(Z.end(), S.begin(), S.end());
+    L32(Cd, 0x02014b50); L16(Cd, 20); L16(Cd, 20); L16(Cd, 2); L16(Cd, 8); L16(Cd, 0x6196); L16(Cd, 0x3050);
+    L32(Cd, Crc); L32(Cd, uint32_t(S.size())); L32(Cd, uint32_t(T.size())); L16(Cd, unsigned(Name.size()));
+    L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L16(Cd, 1); L32(Cd, 0x81800020u); L32(Cd, 0);
+    Cd.insert(Cd.end(), Name.begin(), Name.end());
+    const uint32_t CdAt = uint32_t(Z.size());
+    Z.insert(Z.end(), Cd.begin(), Cd.end());
+    L32(Z, 0x06054b50); L16(Z, 0); L16(Z, 0); L16(Z, 1); L16(Z, 1); L32(Z, uint32_t(Cd.size())); L32(Z, CdAt); L16(Z, 0);
+    NxCoded Y = NxRound("ZIP", 13, Z);
+    CHECK(Y.Ok && Y.R.size() < 300 && Y.R.size() >= 40 && std::memcmp(Y.R.data() + Y.R.size() - 40, "VGZIPR13", 8) == 0);
+    const plugins::Member *Mb = NxFind(Y.Ms, Name.c_str());
+    CHECK(Mb && Mb->where == VG_IN_CONTENT && Mb->size == T.size() && std::memcmp(Y.C.data() + Mb->extents[0].at, T.data(), T.size()) == 0);
+    const vg_plugin *Z13 = plugins::Find("ZIP", 13), *Z12 = plugins::Find("ZIP", 12);
+    CHECK(Z13 && Z13->record_kept);
+    if (Z13 && Z13->record_kept) { vg_reader Rr = PcReader(Y.R); CHECK(Z13->record_kept(&Rr) == 0); }
+    vg_reader Rd = PcReader(Z);
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[256] = "";
+    CHECK(Z12 && Z12->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::strstr(E, "no setting of the zlib family"));
+}
+
 // (arc-winrarzip) ZIP 13's far lazy rule through the host: an Info-ZIP zip 2.x-for-Win32 style member (level 9, DEFL_UNDETERM,
 // a 3-byte match 100 back kept against a 4-byte one 20000 back a byte later), a kind 7 unit of body version 3
 TEST(arc_winrarzip_zip13_far_lazy_rule_through_the_host) {

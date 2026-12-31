@@ -134,6 +134,14 @@ vgzold *vgzold_new_ex3(int level, int wbits, int memlevel, int strategy, int cap
     return h;
 }
 
+vgzold *vgzold_new_far(int level, int wbits, int memlevel, int cap, int notrunc, unsigned farlazy)
+{
+    vgzold *h = vgzold_new_ex3(level, wbits, memlevel, 0, cap, 0, notrunc, 0, 0);
+    if (!h) return NULL;
+    ((deflate_state *)h->z.state)->vg_farlazy = farlazy;
+    return h;
+}
+
 vgzold *vgzold_new_hash(int level, int wbits, int memlevel, int strategy, int cap, int nil1, int notrunc, int hash_bits, int good)
 {
     if (hash_bits < 8 || hash_bits > memlevel + 7 || good < 0 || good > 258) return NULL;

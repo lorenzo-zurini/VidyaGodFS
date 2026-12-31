@@ -173,6 +173,7 @@ struct dizip {
     long block_start;
     /* deflate()'s loop variables */
     int hash_head, nil;
+    unsigned maxd;                     /* (arc-zipgame) the match distance limit: MAX_DIST or p.max_dist */
     unsigned prev_match, match_length, fast_length;
     uint64_t limit;                    /* (MSZIP) the content end of the current block; else content_n */
     int discard;                       /* (MSZIP) the history block's output is not given */
@@ -558,7 +559,7 @@ static int longest_match(dizip *e, int cur_match)
     const uint8_t *scan = e->window + e->strstart;
     const uint8_t *match;
     int len, best_len = (int)e->prev_length;
-    int limit = e->strstart > MAX_DIST ? (int)(e->strstart - MAX_DIST) : e->nil;
+    int limit = e->strstart > e->maxd ? (int)(e->strstart - e->maxd) : e->nil;   /* (arc-zipgame: maxd) */
     const uint8_t *strend = e->window + e->strstart + MAX_MATCH;
     uint8_t scan_end1 = scan[best_len - 1], scan_end = scan[best_len];
     if (e->prev_length >= e->good_match) chain_length >>= 2;
@@ -595,7 +596,7 @@ static void fast_step(dizip *e)
     unsigned match_length = e->fast_length;
     if (e->p.undeterm || e->lookahead >= MIN_MATCH) INSERT_STRING(e, e->strstart, e->hash_head);
     int hash_head = e->hash_head;
-    if (hash_head != e->nil && e->strstart - (unsigned)hash_head <= MAX_DIST) {
+    if (hash_head != e->nil && e->strstart - (unsigned)hash_head <= e->maxd) {   /* (arc-zipgame: maxd) */
         if (!e->p.undeterm && (unsigned)e->nice_match > e->lookahead) e->nice_match = (int)e->lookahead;
         match_length = (unsigned)longest_match(e, hash_head);
         if (match_length > e->lookahead) match_length = e->lookahead;
@@ -633,7 +634,7 @@ static void lazy_step(dizip *e)
     if (e->p.undeterm || e->lookahead >= MIN_MATCH) INSERT_STRING(e, e->strstart, e->hash_head);
     e->prev_length = e->match_length; e->prev_match = e->match_start;
     e->match_length = MIN_MATCH - 1;
-    if (e->hash_head != e->nil && e->prev_length < e->max_lazy_match && e->strstart - (unsigned)e->hash_head <= MAX_DIST &&
+    if (e->hash_head != e->nil && e->prev_length < e->max_lazy_match && e->strstart - (unsigned)e->hash_head <= e->maxd &&   /* (arc-zipgame: maxd) */
         (!e->p.ms || e->lookahead > MIN_MATCH || (e->p.ms_search3 && e->lookahead == MIN_MATCH))) {
         if (!e->p.undeterm && !e->p.ms && (unsigned)e->nice_match > e->lookahead) e->nice_match = (int)e->lookahead;
         e->match_length = (unsigned)longest_match(e, e->hash_head);
@@ -687,6 +688,7 @@ int dizip_makes(const dizip_params *p)
     if (p->lazy > 1) return 0;
     /* (arc-winrarzip) the far lazy rule: both given (each at most the window) or both 0; not with MSZIP */
     if ((p->lazy_far == 0) != (p->lazy_gap == 0) || p->lazy_far > 32768 || p->lazy_gap > 32768 || (p->lazy_far && p->ms)) return 0;
+    if (p->max_dist && (p->ms || p->max_dist <= MAX_DIST || p->max_dist > WSIZE)) return 0;   /* (arc-zipgame) */
     if (p->cfg_good || p->cfg_lazy || p->cfg_nice || p->cfg_chain) {
         /* (arc-oldzip) a configuration of its own: all four given, each in the range Info-ZIP's code works with */
         if (p->ms || p->cfg_good < 1 || p->cfg_good > 258 || p->cfg_lazy < 1 || p->cfg_lazy > 258 || p->cfg_nice < 3 ||
@@ -738,6 +740,7 @@ dizip *dizip_new_hist(const dizip_params *p, uint64_t hist_n, uint64_t content_n
     e->bl_desc = (tree_desc){ 2, extra_blbits, 0, BL_CODES, MAX_BL_BITS, 0 };
     if (window) memcpy(e->window, window, DIZIP_WINDOW);
     e->nil = p->ms ? -1 : 0;
+    e->maxd = p->max_dist ? p->max_dist : MAX_DIST;   /* (arc-zipgame) */
     for (unsigned k = 0; k < (1u << 15); k++) e->head[k] = e->nil;
     for (unsigned k = 0; k < WSIZE; k++) e->prev[k] = e->nil;
     e->limit = p->ms && content_n > MS_CHUNK ? MS_CHUNK : content_n;
