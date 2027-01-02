@@ -1,5 +1,6 @@
 // cidstore.cpp - GEN 10: files by CID, made from their recipes (see cidstore.h).
 #include "cidstore.h"
+#include "keptheap.h"
 #include "vgdelta.h"
 #include "coding.h"
 #include "pluginsource.h"
@@ -14,6 +15,7 @@
 #include <atomic>
 #include <cerrno>
 #include <zstd.h>
+#include <zstd_errors.h>
 #include <list>
 #include <fcntl.h>
 #include <filesystem>
@@ -137,6 +139,89 @@ bool ParseRecipe(const json &J, Recipe &O, std::string &Err)
     Err = "a recipe of unknown kind '" + K + "'"; return false;
 }
 
+// ---- a store's recipes
+uint64_t Table::lay(std::string_view Cid)
+{
+    if (const Range *X = range(Cid)) return X->cid;
+    if (last != ~0ull && at(last) == Cid) return last;       // (a container's members name it one after another)
+    if (used + 1 + Cid.size() > kBlock) { KeptHere Kept; text.emplace_back(new char[kBlock]); used = 0; }
+    last = (text.size() - 1) * kBlock + used;
+    char *P = text.back().get() + used;
+    P[0] = static_cast<char>(static_cast<unsigned char>(Cid.size()));
+    std::memcpy(P + 1, Cid.data(), Cid.size());
+    used += 1 + Cid.size();
+    return last;
+}
+
+const Table::Range *Table::range(std::string_view Cid) const
+{
+    if (find_.empty()) return nullptr;
+    for (size_t K = std::hash<std::string_view>{}(Cid) & (find_.size() - 1); find_[K]; K = (K + 1) & (find_.size() - 1))
+        if (const Range &X = rec(find_[K] - 1); at(X.cid) == Cid) return X.a > X.b ? nullptr : &X;
+    return nullptr;
+}
+
+void Table::grow()
+{
+    std::vector<uint32_t> F(find_.empty() ? 1024 : find_.size() * 2, 0);
+    for (size_t I = 0; I < n; ++I)
+    {
+        size_t K = std::hash<std::string_view>{}(at(rec(I).cid)) & (F.size() - 1);
+        while (F[K]) K = (K + 1) & (F.size() - 1);
+        F[K] = static_cast<uint32_t>(I + 1);
+    }
+    find_ = std::move(F);
+}
+
+void Table::put(const std::string &Cid, Recipe X)
+{
+    drop(Cid);
+    // (a CID too long for its length's byte, or more ranges than a number holds: kept as any other recipe)
+    if (X.kind != Recipe::Range || Cid.size() > 255 || X.src.size() > 255 || n >= 0xFFFFFFF0u)
+    {
+        KeptHere Kept;                                       // (added once, read from then on)
+        Held H;
+        bool Small = true;
+        for (const Piece &P : X.pieces) if (P.cid.size() > 255) Small = false;
+        if (Small)
+        {
+            H.parts.reserve(X.pieces.size());
+            for (const Piece &P : X.pieces) H.parts.push_back({ P.kind == Piece::Src ? lay(P.cid) : 0, P.a, P.n, static_cast<uint8_t>(P.kind) });
+            std::vector<Piece>().swap(X.pieces);
+        }
+        H.r = X;                                             // (copied: its strings from the same heap)
+        rest.insert_or_assign(Cid, std::move(H));
+        return;
+    }
+    if ((n + 1) * 2 > find_.size()) grow();
+    size_t K = std::hash<std::string_view>{}(Cid) & (find_.size() - 1);
+    for (; find_[K]; K = (K + 1) & (find_.size() - 1))
+        if (Range &Was = rec(find_[K] - 1); at(Was.cid) == Cid) { Was.src = lay(X.src); Was.a = X.a; Was.b = X.b; ++live; return; }   // (one taken back, given again)
+    Range R;
+    R.src = lay(X.src);
+    const uint64_t Src = last;
+    R.cid = lay(Cid);
+    last = Src;                                              // (the next member's container is this one's, not this member)
+    R.a = X.a; R.b = X.b;
+    if (n / kRanges == ranges.size()) { KeptHere Kept; ranges.emplace_back(new Range[kRanges]); }
+    rec(n++) = R;
+    find_[K] = static_cast<uint32_t>(n);
+    ++live;
+}
+
+void Table::drop(const std::string &Cid)
+{
+    if (const Range *X = range(Cid)) { Range &W = const_cast<Range &>(*X); W.a = 1; W.b = 0; --live; }
+    rest.erase(Cid);
+}
+
+uint64_t Store::sizeOf(const std::string &Cid) const
+{
+    if (const auto *X = R.range(Cid)) return X->b - X->a;
+    const auto *H = R.held(Cid);
+    return H ? H->r.size : 0;
+}
+
 std::shared_ptr<ZipIndex> Store::zip(const std::string &Key, std::shared_ptr<ByteSource> Src, std::string &Err)
 {
     if (auto It = zips.find(Key); It != zips.end()) return It->second;
@@ -160,7 +245,8 @@ std::shared_ptr<ByteSource> Store::member(const std::string &Tree, const std::st
 
 //The decoded zpatch files of a store, up to kZDisk bytes of scratch in all: the least recently read dropped first (its
 //mapping let go: its space freed once no read holds it). Kept by RECIPE (its tree, member, base and size), never by the
-//CID it claims: two recipes of one CID (a tree's wrong line among them) never serve each other's bytes. Each file decoded
+//CID it claims: two recipes of one CID (a tree's wrong line among them) never serve each other's bytes. (A base put
+//together for a decoder is kept by its CIDs: a store holds one recipe for a CID, and forgets all of this when it is given another.) Each file decoded
 //once, under its own lock, so different files decode at the same time; a zpatch's base may be a zpatch file itself (a
 //release chain: mono 8.1.0 over 7.4.0, 9.0 over 8.1.0): reading the base decodes it, on the same thread, under the
 //base's own lock (a ring of recipes is refused before any decode).
@@ -184,12 +270,21 @@ struct Store::ZCache {
         order.splice(order.begin(), order, It->second);
         return It->second->second;
     }
+    uint64_t decodes = 0;                                                      // (Store::decodedFiles)
+    uint64_t most = kZDisk;                                                    // (Store::keepDecoded)
     void keep(const std::string &K, std::shared_ptr<const Decoded> V) {
+        { std::lock_guard<std::mutex> G(mu); ++decodes; }
+        put(K, std::move(V));
+    }
+    void put(const std::string &K, std::shared_ptr<const Decoded> V) {
         std::lock_guard<std::mutex> G(mu);
         if (at.count(K)) return;
         bytes += V->n;
         order.emplace_front(K, std::move(V)); at[K] = order.begin();
-        while (bytes > kZDisk && order.size() > 1) { bytes -= order.back().second->n; at.erase(order.back().first); order.pop_back(); }
+        trim();
+    }
+    void trim() {                                                              // (mu held)
+        while (bytes > most && order.size() > 1) { bytes -= order.back().second->n; at.erase(order.back().first); order.pop_back(); }
     }
 };
 
@@ -239,51 +334,104 @@ struct Sink {
 #endif
 };
 
+std::atomic<uint64_t> DecodedB{ 0 }, FlattenedB{ 0 };     // (Store::decodedBytes, flattenedBytes)
+
 struct ZPatchSource;
-const uint8_t *FlatOf(const std::shared_ptr<ByteSource> &S, std::shared_ptr<void> &Keep);
+//A decoder wants what it reads flat. Where a source is not (made of pieces, or of a container's parts), its bytes are put
+//together for it: in memory up to kFlatInMemory, for as long as the decode takes; a larger one in a scratch file, kept in
+//the store's cache under its name, for the next file patched over the same. (2 January 2027: every one was written to a
+//scratch file of its own at each decode, and let go after it.)
+constexpr uint64_t kFlatInMemory = 32ull << 20, kFlatAll = 256ull << 20;   // (one; all of the process at once: a chain read cold holds one a link)
+std::atomic<uint64_t> FlatHeld{ 0 };
+const uint8_t *FlatOf(const std::shared_ptr<ByteSource> &S, std::shared_ptr<void> &Keep, const std::shared_ptr<Store::ZCache> &Cache, const std::string &Name);
 
 //A zpatch file: one zstd frame over its base's whole bytes as prefix, streamed into a scratch file when first read (and
 //again after the cache let it go), its base read where it is mapped (or spilled once). Refused unless the member is
 //exactly one frame that decodes to exactly the file's size.
-//Bytes a sink made (a mapped scratch file), read in place.
-struct KeptBytes : ByteSource {
-    std::shared_ptr<const Store::ZCache::Decoded> v;
-    explicit KeptBytes(std::shared_ptr<const Store::ZCache::Decoded> V) : v(std::move(V)) {}
-    uint64_t size() const override { return v->n; }
+//A patched text file (unified, its base and patch at most 16 MiB each): made when it is first read, into a scratch file
+//of the same cache as the zpatch files, and again after the cache let it go. (2 January 2027: it was made when it was
+//opened and kept as long as its store: a store of a whole package's versions would hold every version of every such file.)
+struct PatchSource : ByteSource {
+    std::string key; uint64_t sz; std::shared_ptr<ByteSource> base, patch; std::shared_ptr<Store::ZCache> cache;
+    // (wrong: its recipe makes no such file, whoever reads it and whenever: refused from then on. A read or a scratch
+    // file that failed, a full disk, is no such thing: tried again at the next read. told: said once)
+    std::atomic<bool> wrong{ false }, told{ false };
+    std::string why;                                         // (why it is wrong: set before wrong is)
+    PatchSource(std::string K, uint64_t S, std::shared_ptr<ByteSource> B, std::shared_ptr<ByteSource> P, std::shared_ptr<Store::ZCache> Z)
+        : key(std::move(K)), sz(S), base(std::move(B)), patch(std::move(P)), cache(std::move(Z)) {}
+    uint64_t size() const override { return sz; }
+    std::shared_ptr<const Store::ZCache::Decoded> bytes() {
+        if (wrong) return nullptr;
+        if (auto V = cache->find(key)) return V;
+        const auto L = cache->lockFor(key);
+        std::lock_guard<std::mutex> G(*L);
+        if (wrong) return nullptr;
+        if (auto V = cache->find(key)) return V;
+        std::string Why;
+        bool Forever = false;
+        auto V = decode(Why, Forever);
+        if (!V)
+        {
+            if (Forever) { why = Why; wrong = true; }
+            if (!told.exchange(true)) fprintf(stderr, "vidyagodfs: a patched file (%s) does not read: %s\n", key.c_str(), Why.c_str());
+            return nullptr;
+        }
+        DecodedB += sz;
+        cache->keep(key, V);
+        return V;
+    }
+    std::shared_ptr<const Store::ZCache::Decoded> decode(std::string &Why, bool &Forever) {
+        std::string Old(static_cast<size_t>(base->size()), '\0'), P(static_cast<size_t>(patch->size()), '\0'), New;
+        if ((!Old.empty() && !base->preadAll(Old.data(), Old.size(), 0)) || (!P.empty() && !patch->preadAll(P.data(), P.size(), 0))) { Why = "a patch or its base does not read"; return nullptr; }
+        if (!vgtree::ApplyPatch(Old, P, New, Why)) { Forever = true; return nullptr; }
+        if (New.size() != sz) { Forever = true; Why = "it is made " + std::to_string(New.size()) + " bytes, its recipe says " + std::to_string(sz); return nullptr; }
+        Sink Out;
+        if (!Out.open(Why) || !Out.write(New.data(), New.size(), Why)) return nullptr;
+        return Out.done(Why);
+    }
     ssize_t pread(void *Buf, size_t N, uint64_t Off) override {
-        if (Off >= v->n) return 0;
-        const size_t K = static_cast<size_t>(std::min<uint64_t>(N, v->n - Off));
-        std::memcpy(Buf, v->p + Off, K);
+        if (Off >= sz || N == 0) return 0;
+        const auto V = bytes();
+        if (!V) return -EIO;
+        const size_t K = static_cast<size_t>(std::min<uint64_t>(N, sz - Off));
+        std::memcpy(Buf, V->p + Off, K);
         return static_cast<ssize_t>(K);
     }
 };
 
 struct ZPatchSource : ByteSource {
-    std::string key; uint64_t sz; std::shared_ptr<ByteSource> base, patch; std::shared_ptr<Store::ZCache> cache;
-    std::atomic<bool> failed{ false };                   // (a frame that does not decode: refused from then on, told once)
-    ZPatchSource(std::string K, uint64_t S, std::shared_ptr<ByteSource> B, std::shared_ptr<ByteSource> P, std::shared_ptr<Store::ZCache> Z)
-        : key(std::move(K)), sz(S), base(std::move(B)), patch(std::move(P)), cache(std::move(Z)) {}
+    std::string key, bases; uint64_t sz; std::shared_ptr<ByteSource> base, patch; std::shared_ptr<Store::ZCache> cache;   // (bases: their CIDs)
+    // (wrong: its recipe makes no such file, whoever reads it and whenever: refused from then on. A read or a scratch
+    // file that failed, a full disk, is no such thing: tried again at the next read. told: said once)
+    std::atomic<bool> wrong{ false }, told{ false };
+    std::string why;                                         // (why it is wrong: set before wrong is)
+    ZPatchSource(std::string K, std::string Bs, uint64_t S, std::shared_ptr<ByteSource> B, std::shared_ptr<ByteSource> P, std::shared_ptr<Store::ZCache> Z)
+        : key(std::move(K)), bases(std::move(Bs)), sz(S), base(std::move(B)), patch(std::move(P)), cache(std::move(Z)) {}
     uint64_t size() const override { return sz; }
     std::shared_ptr<const Store::ZCache::Decoded> bytes() {
-        if (failed) return nullptr;
+        if (wrong) return nullptr;
         if (auto V = cache->find(key)) return V;
         const auto L = cache->lockFor(key);
         std::lock_guard<std::mutex> G(*L);
+        if (wrong) return nullptr;
         if (auto V = cache->find(key)) return V;
         std::string Why;
-        auto V = decode(Why);
+        bool Forever = false;
+        auto V = decode(Why, Forever);
         if (!V)
         {
-            if (!failed.exchange(true)) fprintf(stderr, "vidyagodfs: a zpatch file (%s) does not decode: %s\n", key.c_str(), Why.c_str());
+            if (Forever) { why = Why; wrong = true; }
+            if (!told.exchange(true)) fprintf(stderr, "vidyagodfs: a zpatch file (%s) does not decode: %s\n", key.c_str(), Why.c_str());
             return nullptr;
         }
+        DecodedB += sz;
         cache->keep(key, V);
         return V;
     }
     //decoded straight into its scratch file, sized to the file and mapped writable
-    std::shared_ptr<const Store::ZCache::Decoded> decode(std::string &Why) {
+    std::shared_ptr<const Store::ZCache::Decoded> decode(std::string &Why, bool &Forever) {
         std::shared_ptr<void> KeepBase;
-        const uint8_t *B = base->size() ? FlatOf(base, KeepBase) : nullptr;
+        const uint8_t *B = base->size() ? FlatOf(base, KeepBase, cache, "base" + bases) : nullptr;
         if (base->size() && !B) { Why = "its base does not read"; return nullptr; }
         auto V = std::make_shared<Store::ZCache::Decoded>();
         uint8_t *Dst = nullptr;
@@ -311,10 +459,10 @@ struct ZPatchSource : ByteSource {
         //one shot, its member flat too (where the tree is mapped, else spilled once): the whole file is the output buffer,
         //so the decoder keeps no window of its own (streaming would hold up to the whole file in memory)
         std::shared_ptr<void> KeepPatch;
-        const uint8_t *P = patch->size() ? FlatOf(patch, KeepPatch) : nullptr;
+        const uint8_t *P = patch->size() ? FlatOf(patch, KeepPatch, cache, "member" + key) : nullptr;
         if (!P) { Why = "its member does not read"; return nullptr; }
         const size_t Frame = ZSTD_findFrameCompressedSize(P, static_cast<size_t>(patch->size()));
-        if (ZSTD_isError(Frame) || Frame != patch->size()) { Why = ZSTD_isError(Frame) ? ZSTD_getErrorName(Frame) : "bytes after its frame"; return nullptr; }
+        if (ZSTD_isError(Frame) || Frame != patch->size()) { Forever = true; Why = ZSTD_isError(Frame) ? ZSTD_getErrorName(Frame) : "bytes after its frame"; return nullptr; }
         ZSTD_DCtx *D = ZSTD_createDCtx();
         if (!D) { Why = "no zstd context"; return nullptr; }
         struct Free { ZSTD_DCtx *d; ~Free() { ZSTD_freeDCtx(d); } } F{ D };
@@ -322,8 +470,8 @@ struct ZPatchSource : ByteSource {
         { Why = "its base cannot be its prefix"; return nullptr; }
         uint8_t Spare = 0;                                    // (a file of no bytes: somewhere to point the output)
         const size_t N = ZSTD_decompressDCtx(D, Dst ? Dst : &Spare, static_cast<size_t>(sz), P, static_cast<size_t>(patch->size()));
-        if (ZSTD_isError(N)) { Why = ZSTD_getErrorName(N); return nullptr; }                   // (longer than its file: no room)
-        if (N != sz) { Why = "it decodes to " + std::to_string(N) + " bytes, its file is " + std::to_string(sz); return nullptr; }
+        if (ZSTD_isError(N)) { Forever = ZSTD_getErrorCode(N) != ZSTD_error_memory_allocation; Why = ZSTD_getErrorName(N); return nullptr; }                   // (longer than its file: no room)
+        if (N != sz) { Forever = true; Why = "it decodes to " + std::to_string(N) + " bytes, its file is " + std::to_string(sz); return nullptr; }
 #ifndef _WIN32
         if (sz) ::mprotect(Dst, static_cast<size_t>(sz), PROT_READ);
 #endif
@@ -341,12 +489,28 @@ struct ZPatchSource : ByteSource {
 
 //A source's bytes flat: where they are mapped already (a mapped file, a slice of one, a decoded zpatch file), else
 //spilled once to a scratch file and mapped. nullptr when they do not read.
-const uint8_t *FlatOf(const std::shared_ptr<ByteSource> &S, std::shared_ptr<void> &Keep)
+const uint8_t *FlatOf(const std::shared_ptr<ByteSource> &S, std::shared_ptr<void> &Keep, const std::shared_ptr<Store::ZCache> &Cache, const std::string &Name)
 {
     if (auto M = std::dynamic_pointer_cast<MmapByteSource>(S); M && M->p && M->n == S->size()) { Keep = M; return M->p; }
     if (auto Sl = std::dynamic_pointer_cast<SliceByteSource>(S))
         if (auto M = std::dynamic_pointer_cast<MmapByteSource>(Sl->src); M && M->p && Sl->off + Sl->len <= M->n) { Keep = M; return M->p + Sl->off; }
+    if (auto Z = std::dynamic_pointer_cast<PatchSource>(S)) { auto V = Z->bytes(); if (!V) return nullptr; Keep = std::const_pointer_cast<Store::ZCache::Decoded>(V); return V->p; }
     if (auto Z = std::dynamic_pointer_cast<ZPatchSource>(S)) { auto V = Z->bytes(); if (!V) return nullptr; Keep = std::const_pointer_cast<Store::ZCache::Decoded>(V); return V->p; }
+    if (const uint64_t N = S->size(); N <= kFlatInMemory)
+    {
+        if (FlatHeld.fetch_add(N) + N <= kFlatAll)
+        {
+            const auto M = std::shared_ptr<std::vector<uint8_t>>(new std::vector<uint8_t>, [N](std::vector<uint8_t> *X) { delete X; FlatHeld -= N; });
+            M->resize(static_cast<size_t>(N));
+            if (!M->empty() && !S->preadAll(M->data(), M->size(), 0)) return nullptr;
+            Keep = M;
+            return M->data();
+        }
+        FlatHeld -= N;
+    }
+    const auto L = Cache->lockFor(Name);
+    std::lock_guard<std::mutex> G(*L);
+    if (auto V = Cache->find(Name)) { Keep = std::const_pointer_cast<Store::ZCache::Decoded>(V); return V->p; }
     Sink Out; std::string Why;
     if (!Out.open(Why)) return nullptr;
     std::vector<uint8_t> B(8u << 20);
@@ -358,6 +522,10 @@ const uint8_t *FlatOf(const std::shared_ptr<ByteSource> &S, std::shared_ptr<void
     }
     auto V = Out.done(Why);
     if (!V) return nullptr;
+    FlattenedB += V->n;
+#ifndef _WIN32
+    Cache->put(Name, V);                                     // (Windows: a sink there is memory, let go after the decode)
+#endif
     Keep = std::const_pointer_cast<Store::ZCache::Decoded>(V);
     return V->p;
 }
@@ -367,9 +535,9 @@ bool Store::coded(const std::string &Cid, std::string &Plugin, uint32_t &Version
                   std::shared_ptr<ByteSource> &Content, std::shared_ptr<ByteSource> &Record, std::string &Err)
 {
     std::lock_guard<std::recursive_mutex> G(mu);
-    const auto It = R.find(Cid);
-    if (It == R.end() || It->second.kind != Recipe::Coded || It->second.plugin == "vmdesc") return false;
-    const Recipe X = It->second;
+    const auto *H = R.held(Cid);
+    if (!H || H->r.kind != Recipe::Coded || H->r.plugin == "vmdesc") return false;
+    const Recipe X = H->r;
     Content = get(X.src, Err);
     if (!Content) return false;
     Record = X.rec.empty() ? member(X.file, X.member, Err) : get(X.rec, Err);
@@ -387,15 +555,51 @@ std::shared_ptr<ByteSource> Store::get(const std::string &Cid, std::string &Err)
     making.insert(Cid);
     auto S = make(Cid, Err);
     making.erase(Cid);
-    if (S && S->size() != R.at(Cid).size) { Err = Cid + " is made " + std::to_string(S->size()) + " bytes, its recipe says " + std::to_string(R.at(Cid).size); S = nullptr; }
-    if (S) made[Cid] = S;
+    if (S && S->size() != sizeOf(Cid)) { Err = Cid + " is made " + std::to_string(S->size()) + " bytes, its recipe says " + std::to_string(sizeOf(Cid)); S = nullptr; }
+    // (a range is as cheap to make as to keep: a package's archives are millions of them, each asked for once)
+    if (S && !R.range(Cid)) made[Cid] = S;
     return S;
+}
+
+std::shared_ptr<Store::ZCache> Store::decoded()
+{
+    if (!zcache) { zcache = std::make_shared<ZCache>(); zcache->most = zmost; }
+    return zcache;
+}
+
+bool Store::refused(const std::string &Cid, std::string &Why)
+{
+    std::lock_guard<std::recursive_mutex> G(mu);
+    const auto It = made.find(Cid);
+    const auto *P = It == made.end() ? nullptr : dynamic_cast<const PatchSource *>(It->second.get());
+    if (!P || !P->wrong) return false;
+    Why = P->why;
+    return true;
+}
+
+uint64_t Store::decodedBytes() { return DecodedB.load(); }
+uint64_t Store::flattenedBytes() { return FlattenedB.load(); }
+uint64_t Store::decodedFiles()
+{
+    std::lock_guard<std::recursive_mutex> G(mu);
+    if (!zcache) return 0;
+    std::lock_guard<std::mutex> Z(zcache->mu);
+    return zcache->decodes;
+}
+
+void Store::keepDecoded(uint64_t Most)
+{
+    std::lock_guard<std::recursive_mutex> G(mu);
+    zmost = Most;
+    if (!zcache) return;
+    std::lock_guard<std::mutex> Z(zcache->mu);
+    zcache->most = Most; zcache->trim();
 }
 
 void Store::drop(const std::string &Cid)
 {
     std::lock_guard<std::recursive_mutex> G(mu);
-    R.erase(Cid);
+    R.drop(Cid);
     made.erase(Cid);
 }
 
@@ -473,9 +677,19 @@ size_t Store::PartsOf(const std::string &Cid, std::string &Err)
 
 std::shared_ptr<ByteSource> Store::make(const std::string &Cid, std::string &Err)
 {
-    const auto It = R.find(Cid);
-    if (It == R.end()) { Err = "no recipe makes " + Cid; return nullptr; }
-    const Recipe &X = It->second;
+    if (const auto *Rg = R.range(Cid))
+    {
+        const std::string Src = R.cid(Rg->src);
+        const uint64_t A = Rg->a, B = Rg->b;
+        auto S = get(Src, Err); if (!S) return nullptr;
+        if (B > S->size()) { Err = "a range past the end of " + Src; return nullptr; }
+        auto C = std::make_shared<Composed>();
+        C->add(S, A, B - A);
+        return C;
+    }
+    const auto *H = R.held(Cid);
+    if (!H) { Err = "no recipe makes " + Cid; return nullptr; }
+    const Recipe &X = H->r;
     switch (X.kind) {
     case Recipe::Plain: return OpenFile(X.file, Err);
     case Recipe::ZipMember: {
@@ -510,17 +724,22 @@ std::shared_ptr<ByteSource> Store::make(const std::string &Cid, std::string &Err
         if (!X.add.empty()) { auto M = member(X.file, X.add, Err); if (!M) return nullptr; Add = vgtree::SeekableZstdSource(M, Err); if (!Add) return nullptr; }
         auto C = std::make_shared<Composed>();
         uint64_t AddAt = 0;
-        for (const Piece &P : X.pieces) {
-            if (P.kind == Piece::Zero) C->push(std::make_shared<ZeroByteSource>(P.n), 0, P.n);
-            else if (P.kind == Piece::New) {
-                if (AddAt + P.n > Add->size()) { Err = "pieces read past their add member"; return nullptr; }
-                C->add(Add, AddAt, P.n); AddAt += P.n;
-            } else {
-                auto S = get(P.cid, Err); if (!S) return nullptr;
-                if (P.b > S->size()) { Err = "a piece past the end of " + P.cid; return nullptr; }
-                C->add(S, P.a, P.n);
+        const auto Take = [&](uint8_t Kind, const std::string &Src, uint64_t A, uint64_t N) {
+            if (Kind == Piece::Zero) { C->push(std::make_shared<ZeroByteSource>(N), 0, N); return true; }
+            if (Kind == Piece::New)
+            {
+                if (!Add || N > Add->size() || AddAt > Add->size() - N) { Err = "pieces read past their add member"; return false; }
+                C->add(Add, AddAt, N); AddAt += N;
+                return true;
             }
-        }
+            auto S = get(Src, Err);
+            if (!S) return false;
+            if (N > S->size() || A > S->size() - N) { Err = "a piece past the end of " + Src; return false; }
+            C->add(S, A, N);
+            return true;
+        };
+        for (const Table::Part &P : H->parts) if (!Take(P.kind, P.kind == Piece::Src ? R.cid(P.cid) : std::string(), P.a, P.n)) return nullptr;
+        for (const Piece &P : X.pieces) if (!Take(P.kind, P.cid, P.a, P.n)) return nullptr;   // (one with a name too long to lay: kept as it was read)
         if (Add && AddAt != Add->size()) { Err = "pieces that leave bytes of their add member unread"; return nullptr; }
         return C;
     }
@@ -528,16 +747,8 @@ std::shared_ptr<ByteSource> Store::make(const std::string &Cid, std::string &Err
         auto B = get(X.src, Err); if (!B) return nullptr;
         auto M = member(X.file, X.member, Err); if (!M) return nullptr;
         if (B->size() > (16u << 20) || M->size() > (16u << 20)) { Err = "a patch or its base over 16 MiB"; return nullptr; }
-        std::string Old(static_cast<size_t>(B->size()), '\0'), P(static_cast<size_t>(M->size()), '\0'), New;
-        if ((!Old.empty() && !B->preadAll(Old.data(), Old.size(), 0)) || (!P.empty() && !M->preadAll(P.data(), P.size(), 0))) { Err = "a patch or its base does not read"; return nullptr; }
-        if (!vgtree::ApplyPatch(Old, P, New, Err)) return nullptr;
-        // (kept for the store's life like every source it makes: in a scratch file, mapped, not in memory. A package of
-        // thousands of patched files held them all at once, up to 16 MiB each. 24 December)
-        Sink Out; std::string Why;
-        if (!Out.open(Why) || !Out.write(New.data(), New.size(), Why)) { Err = Why; return nullptr; }
-        auto V = Out.done(Why);
-        if (!V) { Err = Why; return nullptr; }
-        return std::make_shared<KeptBytes>(std::move(V));
+        const std::string Key = "patch" + std::string(1, '\0') + X.file + std::string(1, '\0') + X.member + std::string(1, '\0') + X.src + std::string(1, '\0') + std::to_string(X.size);
+        return std::make_shared<PatchSource>(Key, X.size, std::move(B), std::move(M), decoded());
     }
     case Recipe::Coded: {
         auto C = get(X.src, Err); if (!C) return nullptr;
@@ -583,10 +794,9 @@ std::shared_ptr<ByteSource> Store::make(const std::string &Cid, std::string &Err
             if (Fs == ZSTD_CONTENTSIZE_ERROR) { Err = "a zpatch member that is no zstd frame"; return nullptr; }
             if (Fs != ZSTD_CONTENTSIZE_UNKNOWN && Fs != X.size) { Err = "a zpatch frame that says another size than its file's"; return nullptr; }
         }
-        if (!zcache) zcache = std::make_shared<ZCache>();
         std::string Bases = X.src; for (const std::string &S : X.srcs) Bases += "+" + S;
         const std::string Key = X.file + std::string(1, '\0') + X.member + std::string(1, '\0') + Bases + std::string(1, '\0') + std::to_string(X.size);
-        return std::make_shared<ZPatchSource>(Key, X.size, std::move(B), std::move(M), zcache);
+        return std::make_shared<ZPatchSource>(Key, Bases, X.size, std::move(B), std::move(M), decoded());
     }
     }
     Err = "an unknown recipe"; return nullptr;
